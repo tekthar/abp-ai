@@ -6,6 +6,8 @@ All notable changes to AbpAi are written here. The format follows
 
 ## [Unreleased]
 
+## [0.11.0] - 2026-11-29
+
 Two new packages; AbpAi's own are unchanged.
 
 ### Added
