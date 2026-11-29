@@ -210,16 +210,45 @@ content is often the answer.
   upload whose Flate stream is a few kilobytes of packed zeros can inflate to gigabytes in the reading's process, as
   it could since 0.11.0. `ReadTimeout` doesn't bound memory, and an `OutOfMemoryException` isn't something to recover
   from. A stream's `/Length` is its packed size, so it says nothing about what it inflates to.
-- **For 0.13.0, a pre-scan** before PdfPig opens the file: each FlateDecode stream inflated by the package itself,
-  through a `ZLibStream` whose output is counted and thrown away, and the document refused when one stream, or all
-  together, passes `MaxUnzippedBytes`, as a Word file's zip is checked. It needs no new process and covers the filter
-  almost every inflation bomb uses. LZW and the other filters (which expand far less) stay a known limit, as does
-  anything else in PdfPig's own reading, until PDFs are read in a process of their own with a memory cap (a child
-  process, or AbpSandbox): the sturdy fix, left open below.
+- **For 0.13.0, the package's own filters inside PdfPig** (Toda Dev's proposal, replacing a pre-scan of the file).
+  The reader opens each PDF with `ParsingOptions.FilterProvider` set to a provider made for that document.
+  - **What it gives:** its own `FlateDecode`, `LZWDecode` and `RunLengthDecode`. The others come from
+    `DefaultFilterProvider.Instance`, wrapped so that their output counts too.
+  - **How the cap works:** the package's filters write through a stream that counts what they output and throws past
+    `MaxUnzippedBytes`, the cap a Word file's zip has. The count is one running total per document.
+  - **Why this beats a pre-scan:**
+    - Every stream is decoded once.
+    - PdfPig's 0.1.16 source sends all its reading's decodes through that provider: object streams, xref streams,
+      content streams, fonts, CMaps, pictures, forms. A pre-scan of the raw file wouldn't see what sits inside an object
+      stream.
+    - LZW is closed too.
+  - **What the filters must do themselves:**
+    - The PNG and TIFF predictors, since PdfPig's `PngPredictor` is internal. A predictor never makes data larger, so
+      the count is taken before it runs.
+    - LZW's `EarlyChange`.
+    - Corrupt data still comes back as it came in, as PdfPig's Flate does.
+  - **Why a thrown cap isn't enough on its own:** PdfPig catches some exceptions as it reads. Its Flate filter returns
+    the input on any error, and lenient parsing falls back when an object fails. So the provider also records that the
+    cap was passed, and the reader checks that record after each PdfPig call. Past the cap it refuses the document with
+    the size message, whatever PdfPig did with the exception.
+  - **The other filters:**
+    - **RunLength** is the package's own too. It expands at most 128 times its input, but filters chain, so its input
+      can be a Flate stream's output already near the cap. A check after decoding wouldn't bound it.
+    - **ASCIIHex and ASCII85** come from PdfPig and are counted after they return. ASCIIHex halves its input, and
+      ASCII85 at most quadruples it (its `z`).
+    - **CCITT** comes from PdfPig, once its declared `Columns` × `Rows` fits what's left of the cap.
+    - **DCT, JPX and JBIG2** aren't decoded by PdfPig 0.1.16: it throws `NotSupportedException`, and a JPEG figure is
+      kept as its raw bytes.
+  - **Tests:**
+    - a Flate bomb inside an object stream and one inside a page's content stream, both refused with the size message;
+    - an LZW bomb, and a RunLength stream chained after a Flate one;
+    - a PDF with a predictor reading as before.
+  - **What's left:** anything else in PdfPig's own reading stays a known limit until PDFs are read in a process of
+    their own with a memory cap (a child process, or AbpSandbox): the sturdy fix, left open below.
 
 ## Open
 
 - Reading PDFs in a process of their own with a memory cap (a child process, or AbpSandbox), so no file a parser
-  mishandles can take the server's memory, after 0.13.0's pre-scan of Flate streams.
+  mishandles can take the server's memory. This remains the backstop after 0.13.0's counting filters.
 - Whether a document's class should also decide who reads it (sensitive documents for some of a scope's people), or
   only where its text may go.
