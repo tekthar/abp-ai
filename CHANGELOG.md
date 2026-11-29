@@ -6,7 +6,9 @@ All notable changes to AbpAi are written here. The format follows
 
 ## [Unreleased]
 
-## [0.13.0] - 2026-11-29
+## [0.13.1] - 2026-11-29
+
+0.13.0 was tagged but never published: its release run stopped at the names check. 0.13.1 is that release.
 
 AbpDocuments: a PDF's streams are unpacked through the package's own filters, which count what they write. Nothing
 for a host to change.
