@@ -19,7 +19,8 @@ public sealed class DocumentsOptions
 
     /// <summary>
     /// The most bytes a Word file may unzip to, and a PDF's streams unpack to in all besides its pictures (each picture
-    /// may unpack to 8 bytes a pixel, up to <see cref="MaxImagePixels"/>): 100 MB.
+    /// may unpack to 8 bytes a pixel, and a page's pictures together to what one of <see cref="MaxImagePixels"/> may):
+    /// 100 MB.
     /// </summary>
     public long MaxUnzippedBytes { get; set; } = 100L * 1024 * 1024;
 

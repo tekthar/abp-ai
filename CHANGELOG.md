@@ -12,12 +12,13 @@ for a host to change.
 ### Fixed
 
 - **A PDF can no longer unpack past memory** (the known limit in 0.12.0). PdfPig is given the package's filters
-  (`ParsingOptions.FilterProvider`): Flate, LZW and RunLength its own, and the rest PdfPig's, counted.
+  (`ParsingOptions.FilterProvider`): Flate, LZW, RunLength and ASCII85 its own, and the rest PdfPig's, counted.
   - What PdfPig decodes as it reads (object streams, cross-reference streams, content streams, fonts, forms) takes
     from one running total per document, `MaxUnzippedBytes` (100 MB). Past it, the document fails with "The PDF's
     contents unpack to more than 100 MB.", whatever PdfPig made of it, and nothing more of it is decoded.
   - A picture the reader decodes (a figure, a scanned page's image) has its own allowance of 8 bytes a pixel and a
-    megabyte, so a scanned document isn't refused for its pages. A picture past its allowance is left out.
+    megabyte, so a scanned document isn't refused for its pages. A page's pictures share one of what a picture of
+    `MaxImagePixels` may take. A picture past either is left out.
   - A CCITT picture is decoded only once the rows it says it has fit: its height when `/Rows` is 0 or missing. One
     that says neither isn't decoded.
   - Decoding stops at the reading's deadline (`ReadTimeout`) too, not only between pages.

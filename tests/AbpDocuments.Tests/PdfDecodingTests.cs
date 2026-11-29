@@ -68,6 +68,72 @@ public class PdfDecodingTests
     }
 
     [Fact]
+    public void ASCII85_after_Flate_is_counted_as_it_writes()
+    {
+        SourcePage page = Assert.Single(PageReaders.Read(DocumentKinds.Pdf, HandPdf.WithContent(padding: 1000, filter: "ASCII85Decode"), Limits(), default));
+        Assert.Contains("Hello, packed world.", page.Text);
+
+        // 2 MB of zeros as 512 KB of z, packed by Flate: Flate's 512 KB fits, ASCII85's 2 MB doesn't.
+        Assert.Equal(TooLarge, Refused(HandPdf.WithContent(padding: 2 * (int)Megabyte, filter: "ASCII85Decode"), Limits()).Message);
+
+        PdfDecoding decoding = new(Megabyte, 40_000_000, default);
+        IFilterProvider filters = decoding.Filters();
+        Memory<byte> zs = Assert.Single(filters.GetNamedFilters([NameToken.FlateDecode]))
+            .Decode(Packed([.. Enumerable.Repeat((byte)'z', 512 * 1024)]), Stream(NameToken.FlateDecode), filters, 0);
+        Assert.Equal(512 * 1024, decoding.Used);
+        Assert.Throws<PdfTooLargeException>(() => Assert.Single(filters.GetNamedFilters([NameToken.Ascii85Decode])).Decode(zs, Stream(NameToken.Ascii85Decode), filters, 0));
+        Assert.True(decoding.Used <= Megabyte + 8192);
+    }
+
+    [Theory]
+    [InlineData(0, true)]
+    [InlineData(1, true)]
+    [InlineData(2, false)]
+    [InlineData(3, true)]
+    [InlineData(1001, false)]
+    [InlineData(4096, true)]
+    public void ASCII85_decodes_as_PdfPigs_own(int length, bool ended)
+    {
+        Random random = new(length);
+        byte[] data = new byte[length];
+        random.NextBytes(data);
+        if (length >= 16)
+        {
+            data.AsSpan(4, 8).Clear(); // two groups of zeros, written as z
+        }
+
+        // Lines broken as a writer breaks them, and the end marker or none.
+        string text = Ascii85.Encode(data, ended);
+        byte[] coded = Encoding.ASCII.GetBytes(string.Join("\r\n", text.Chunk(64).Select(c => new string(c))));
+        DictionaryToken stream = Stream(NameToken.Ascii85Decode);
+        PdfDecoding decoding = new(Megabyte, 40_000_000, default);
+        IFilterProvider filters = decoding.Filters();
+        byte[] ours = Assert.Single(filters.GetNamedFilters([NameToken.Ascii85Decode])).Decode(coded, stream, filters, 0).ToArray();
+        Assert.Equal(new Ascii85Filter().Decode(coded, stream, DefaultFilterProvider.Instance, 0).ToArray(), ours);
+        Assert.Equal(data, ours);
+
+        // A z inside a group is an error to both.
+        byte[] broken = Encoding.ASCII.GetBytes("9jqoz^~>");
+        Assert.Throws<InvalidOperationException>(() => new Ascii85Filter().Decode(broken, stream, DefaultFilterProvider.Instance, 0));
+        Assert.Throws<InvalidOperationException>(() => Assert.Single(filters.GetNamedFilters([NameToken.Ascii85Decode])).Decode(broken, stream, filters, 0));
+    }
+
+    [Fact]
+    public void A_pages_pictures_share_an_allowance_and_the_next_page_starts_again()
+    {
+        // Pictures of a million pixels in colour, 3 MB each, at most a million pixels a picture: a page's pictures may
+        // take 8 MB and a megabyte together. On each of two pages, three of four are figures and the last is left out.
+        ReadLimits limits = new(10, MaxImagePixels: 1_000_000);
+        IReadOnlyList<SourcePage> pages = PageReaders.Read(DocumentKinds.Pdf, HandPdf.WithPictures(pages: 2, perPage: 4), limits, default);
+        Assert.Equal(2, pages.Count);
+        Assert.All(pages, p => Assert.Equal(3, p.Figures.Count));
+
+        // What they share: what one picture of the most pixels may take.
+        PdfDecoding decoding = new(Megabyte, 1_000_000, default);
+        Assert.Equal(8_000_000 + PdfDecoding.PictureSlack, decoding.MostOnAPage);
+    }
+
+    [Fact]
     public void A_real_inflation_bomb_is_refused_at_the_default_most()
     {
         // 512 MB of spaces packed to about half a megabyte: refused at 100 MB.
@@ -272,6 +338,41 @@ public class PdfDecodingTests
     }
 }
 
+/// <summary>An ASCII85 encoder: five characters for four bytes, z for four zeros, a last group of one more character than its bytes.</summary>
+internal static class Ascii85
+{
+    public static string Encode(byte[] data, bool ended)
+    {
+        StringBuilder text = new();
+        for (int i = 0; i < data.Length; i += 4)
+        {
+            int n = Math.Min(4, data.Length - i);
+            uint value = 0;
+            for (int k = 0; k < 4; k++)
+            {
+                value = (value << 8) | (k < n ? data[i + k] : 0u);
+            }
+
+            if (n == 4 && value == 0)
+            {
+                text.Append('z');
+                continue;
+            }
+
+            char[] group = new char[5];
+            for (int k = 4; k >= 0; k--)
+            {
+                group[k] = (char)(value % 85 + 33);
+                value /= 85;
+            }
+
+            text.Append(group, 0, n + 1);
+        }
+
+        return ended ? text.Append("~>").ToString() : text.ToString();
+    }
+}
+
 /// <summary>An LZW encoder as PDF's: codes from 9 to 12 bits, high bits first, a Clear code when the table is full.</summary>
 internal static class Lzw
 {
@@ -367,6 +468,9 @@ internal static class HandPdf
         (byte[] data, string filters) = filter switch
         {
             "LZWDecode" => (Lzw.Encode([.. Ascii(Text), .. Enumerable.Repeat((byte)' ', padding)]), "/LZWDecode"),
+            // The text, then zeros (white space to a content stream) written as z, the ASCII85 packed by Flate.
+            "ASCII85Decode" => (PdfDecodingTests.Packed(Ascii(Ascii85.Encode([.. Ascii(Text.PadRight((Text.Length + 3) / 4 * 4)), .. new byte[padding / 4 * 4]], ended: true))),
+                "[/FlateDecode /ASCII85Decode]"),
             "RunLengthDecode" => (PdfDecodingTests.Packed(RunLength(Text, padding)), "[/FlateDecode /RunLengthDecode]"),
             _ => (PdfDecodingTests.Packed(Ascii(Text), padding), "/FlateDecode"),
         };
@@ -478,6 +582,43 @@ internal static class HandPdf
             StreamObject("/Type /XObject /Subtype /Image /Width 400 /Height 300 /ColorSpace /DeviceGray /BitsPerComponent 8 /Filter /FlateDecode",
                 PdfDecodingTests.Packed(pixels)),
         ]);
+    }
+
+    /// <summary>
+    /// Pages of text with so many copies of one picture each: 1,000 by 1,000 in colour, 3 MB unpacked, drawn 200 by
+    /// 150 points, top to bottom.
+    /// </summary>
+    public static byte[] WithPictures(int pages, int perPage)
+    {
+        byte[] pixels = new byte[1000 * 1000 * 3];
+        for (int i = 0; i < pixels.Length; i++)
+        {
+            pixels[i] = (byte)(i / 3 % 1000 * 255 / 1000);
+        }
+
+        StringBuilder content = new("BT /F1 12 Tf 40 800 Td (A page of text with pictures on it, as reports have.) Tj ET\n");
+        for (int i = 0; i < perPage; i++)
+        {
+            content.Append($"q 200 0 0 150 50 {600 - i * 170} cm /Im1 Do Q\n");
+        }
+
+        int first = 5; // the first page's object; each page's content follows it
+        string kids = string.Join(" ", Enumerable.Range(0, pages).Select(i => $"{first + i * 2} 0 R"));
+        List<byte[]> objects =
+        [
+            Ascii("<< /Type /Catalog /Pages 2 0 R >>"),
+            Ascii($"<< /Type /Pages /Kids [{kids}] /Count {pages} >>"),
+            Ascii("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>"),
+            StreamObject("/Type /XObject /Subtype /Image /Width 1000 /Height 1000 /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /FlateDecode",
+                PdfDecodingTests.Packed(pixels)),
+        ];
+        for (int i = 0; i < pages; i++)
+        {
+            objects.Add(Ascii($"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Resources << /Font << /F1 3 0 R >> /XObject << /Im1 4 0 R >> >> /Contents {first + i * 2 + 1} 0 R >>"));
+            objects.Add(StreamObject("", Ascii(content.ToString())));
+        }
+
+        return Classic(objects);
     }
 
     /// <summary>Objects numbered from 1, the first the catalog, with a classic cross-reference table.</summary>

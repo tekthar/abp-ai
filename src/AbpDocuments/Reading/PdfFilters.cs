@@ -18,10 +18,12 @@ internal sealed class PdfPictureTooLargeException() : Exception("A picture's str
 /// <summary>
 /// A PDF's decoding, counted as it decodes: everything PdfPig decodes as it reads (object streams, content streams,
 /// fonts, forms) takes from one running total for the document. A picture the reader decodes (a figure, a scanned
-/// page) takes from an allowance of its own, of the bytes its size allows, so a scanned document isn't refused for
-/// its pages' images; what a stream's dictionary says it is gives it nothing. Past the total, or past the reading's
-/// deadline, every filter returns nothing at once, so a lenient PdfPig that keeps going decodes nothing more. The
-/// reader checks <see cref="Passed"/> after each PdfPig call, since PdfPig catches some of what the filters throw.
+/// page) takes from an allowance of its own, of the bytes its size allows, and from one the page's pictures share, of
+/// what a picture of the most pixels may take: PdfPig keeps a picture's decoded bytes while the page's pictures are
+/// held, so they add up on a page, and are let go at the next. So a scanned document isn't refused for its pages'
+/// images; what a stream's dictionary says it is gives it nothing. Past the total, or past the reading's deadline,
+/// every filter returns nothing at once, so a lenient PdfPig that keeps going decodes nothing more. The reader checks
+/// <see cref="Passed"/> after each PdfPig call, since PdfPig catches some of what the filters throw.
 /// </summary>
 /// <param name="most">The most a document's streams unpack to, in all, besides its pictures.</param>
 /// <param name="maxImagePixels">The most pixels a picture may have: it and its mask unpack to no more than 8 bytes each.</param>
@@ -31,7 +33,11 @@ internal sealed class PdfDecoding(long most, long maxImagePixels, CancellationTo
     internal const long PictureSlack = 1024 * 1024;
 
     private long _used;
+    private long _pagePictures;
     private PdfMeter? _picture;
+
+    /// <summary>The most a page's pictures may unpack to, together: what one of the most pixels may.</summary>
+    public long MostOnAPage => maxImagePixels * 8 + PictureSlack;
 
     public long Most => most;
 
@@ -66,6 +72,19 @@ internal sealed class PdfDecoding(long most, long maxImagePixels, CancellationTo
         public void Dispose() => decoding._picture = null;
     }
 
+    /// <summary>The next page is read: the last page's pictures are let go, and this one's start from nothing.</summary>
+    public void NextPage() => _pagePictures = 0;
+
+    /// <summary>A picture's bytes taken from what the page's pictures share: past it, the picture is left out.</summary>
+    internal void TakeOnPage(long bytes)
+    {
+        _pagePictures += bytes;
+        if (_pagePictures > MostOnAPage)
+        {
+            throw new PdfPictureTooLargeException();
+        }
+    }
+
     /// <summary>The document's bytes taken: past the most, it's refused, and nothing more is decoded.</summary>
     internal void Take(long bytes)
     {
@@ -79,13 +98,13 @@ internal sealed class PdfDecoding(long most, long maxImagePixels, CancellationTo
 
 }
 
-/// <summary>What one stream's decoding has taken: of a picture's own allowance, or of the document's.</summary>
+/// <summary>What one stream's decoding has taken: of a picture's own allowance and its page's, or of the document's.</summary>
 internal sealed class PdfMeter(PdfDecoding decoding, long? picture)
 {
     private long _used;
 
     /// <summary>How many bytes are left to take.</summary>
-    public long Left => picture is { } most ? most - _used : decoding.Most - decoding.Used;
+    public long Left => picture is { } most ? Math.Min(most - _used, decoding.MostOnAPage) : decoding.Most - decoding.Used;
 
     /// <summary>Bytes about to be written or allocated: past what's left, the stream (a picture) or the document is refused.</summary>
     public void Take(long bytes)
@@ -98,6 +117,8 @@ internal sealed class PdfMeter(PdfDecoding decoding, long? picture)
             {
                 throw new PdfPictureTooLargeException();
             }
+
+            decoding.TakeOnPage(bytes);
         }
         else
         {
@@ -164,10 +185,10 @@ internal sealed class PdfOutput : Stream
 }
 
 /// <summary>
-/// The filters PdfPig reads a document with: Flate, LZW and RunLength the package's own, counting as they write;
-/// ASCIIHex and ASCII85 PdfPig's, counted when they return (they at most quadruple what they're given); CCITT PdfPig's,
-/// once the size it says it is fits; DCT, JPX and JBIG2 PdfPig's, which it doesn't decode. Every one returns nothing
-/// once the decoding has stopped.
+/// The filters PdfPig reads a document with: Flate, LZW, RunLength and ASCII85 the package's own, counting as they
+/// write (each may come after another in a chain, whose output is already near the most); ASCIIHex PdfPig's, counted
+/// when it returns (it halves what it's given); CCITT PdfPig's, once the size it says it is fits; DCT, JPX and JBIG2
+/// PdfPig's, which it doesn't decode. Every one returns nothing once the decoding has stopped.
 /// </summary>
 internal sealed class PdfFilters(PdfDecoding decoding) : BaseFilterProvider(Of(decoding))
 {
@@ -176,7 +197,7 @@ internal sealed class PdfFilters(PdfDecoding decoding) : BaseFilterProvider(Of(d
         IFilter flate = new PdfFlateFilter(decoding);
         IFilter lzw = new PdfLzwFilter(decoding);
         IFilter runLength = new PdfRunLengthFilter(decoding);
-        IFilter ascii85 = new PdfCountedFilter(new Ascii85Filter(), decoding);
+        IFilter ascii85 = new PdfAscii85Filter(decoding);
         IFilter asciiHex = new PdfCountedFilter(new AsciiHexDecodeFilter(), decoding);
         IFilter ccitt = new PdfCcittFilter(new CcittFaxDecodeFilter(), decoding);
         IFilter dct = new PdfStoppedFilter(new DctDecodeFilter(), decoding);
@@ -439,7 +460,108 @@ internal sealed class PdfRunLengthFilter(PdfDecoding decoding) : IFilter
     }
 }
 
-/// <summary>A filter of PdfPig's that at most quadruples what it's given (ASCIIHex, ASCII85): what it returns is counted.</summary>
+/// <summary>
+/// ASCII85Decode: groups of five characters (from <c>!</c>) written as four bytes through the meter, <c>z</c> four zeros,
+/// a last group of two to four characters one byte fewer, <c>~&gt;</c> the end. It decodes as PdfPig's own: only space,
+/// CR and LF are skipped, and a <c>z</c> inside a group is an error. Its own since a <c>z</c> makes four bytes of one,
+/// so after a Flate stream already near the most it would make four times that before a count after it saw any.
+/// </summary>
+internal sealed class PdfAscii85Filter(PdfDecoding decoding) : IFilter
+{
+    private static readonly int[] Powers = [52200625, 614125, 7225, 85, 1];
+
+    public bool IsSupported => true;
+
+    public Memory<byte> Decode(Memory<byte> input, DictionaryToken streamDictionary, IFilterProvider filterProvider, int filterIndex)
+    {
+        if (decoding.Stopped)
+        {
+            return Memory<byte>.Empty;
+        }
+
+        PdfMeter meter = decoding.Meter();
+        using PdfOutput output = new(meter, input.Length);
+        ReadOnlySpan<byte> span = input.Span;
+        Span<byte> group = stackalloc byte[5];
+        Span<byte> four = stackalloc byte[4];
+        byte[] buffer = new byte[8192];
+        int buffered = 0, n = 0;
+        void Put(ReadOnlySpan<byte> bytes)
+        {
+            if (buffered + bytes.Length > buffer.Length)
+            {
+                output.Write(buffer, 0, buffered);
+                buffered = 0;
+            }
+
+            bytes.CopyTo(buffer.AsSpan(buffered));
+            buffered += bytes.Length;
+        }
+
+        for (int i = 0; i < span.Length; i++)
+        {
+            byte b = span[i];
+            if (b is (byte)' ' or (byte)'\r' or (byte)'\n')
+            {
+                continue;
+            }
+
+            if (b == '~' && (i == span.Length - 1 || span[i + 1] == '>'))
+            {
+                break;
+            }
+
+            if (b == 'z')
+            {
+                if (n > 0)
+                {
+                    throw new InvalidOperationException("Encountered z within a 5 character block");
+                }
+
+                Put([0, 0, 0, 0]);
+                continue;
+            }
+
+            group[n++] = unchecked((byte)(b - 33));
+            if (n == 5)
+            {
+                Put(Bytes(group, 5, four));
+                n = 0;
+            }
+        }
+
+        if (n >= 2)
+        {
+            Put(Bytes(group, n, four));
+        }
+
+        output.Write(buffer, 0, buffered);
+        return output.Written;
+    }
+
+    /// <summary>A group's bytes: four for five characters, one fewer than its characters for a last group, padded with <c>u</c>.</summary>
+    private static ReadOnlySpan<byte> Bytes(Span<byte> group, int count, Span<byte> into)
+    {
+        for (int i = count; i < 5; i++)
+        {
+            group[i] = 84;
+        }
+
+        int value = 0;
+        for (int i = 0; i < 5; i++)
+        {
+            value = unchecked(value + group[i] * Powers[i]);
+        }
+
+        into[0] = (byte)(value >> 24);
+        into[1] = (byte)(value >> 16);
+        into[2] = (byte)(value >> 8);
+        into[3] = (byte)value;
+        return into[..(count - 1)];
+    }
+}
+
+/// <summary>A filter of PdfPig's that halves what it's given (ASCIIHex): what it returns is counted.</summary>
 internal sealed class PdfCountedFilter(IFilter filter, PdfDecoding decoding) : IFilter
 {
     public bool IsSupported => filter.IsSupported;

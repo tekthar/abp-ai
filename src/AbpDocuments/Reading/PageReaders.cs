@@ -190,6 +190,7 @@ public static class PageReaders
             for (int n = 1; n <= pdf.NumberOfPages; n++)
             {
                 cancellationToken.ThrowIfCancellationRequested();
+                decoding.NextPage();
                 PdfPage page;
                 try
                 {

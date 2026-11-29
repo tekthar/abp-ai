@@ -213,7 +213,7 @@ content is often the answer.
 - **0.13.0 counts what PdfPig decodes, with the package's own filters inside it** (Toda Dev's proposal, replacing a
   pre-scan of the file; `Reading/PdfFilters.cs`). The reader opens each PDF with `ParsingOptions.FilterProvider` set
   to a provider made for that document.
-  - **What it gives:** its own `FlateDecode`, `LZWDecode` and `RunLengthDecode`. The others come from
+  - **What it gives:** its own `FlateDecode`, `LZWDecode`, `RunLengthDecode` and `ASCII85Decode`. The others come from
     `DefaultFilterProvider.Instance`, wrapped so that their output counts too.
   - **How the cap works:** the package's filters write through a stream that counts what they output and throws past
     `MaxUnzippedBytes`, the cap a Word file's zip has. The count is one running total per document. Once it's
@@ -224,6 +224,13 @@ content is often the answer.
     document's pages would otherwise pass 100 MB, and the picture's size (at most `MaxImagePixels`) bounds it already.
     A picture past its allowance is left out, as one with too many pixels is. The allowance applies only while the
     reader decodes that picture: a stream whose dictionary says it's a picture gets nothing for saying so.
+  - **A page's pictures share an allowance too**, of what one picture of `MaxImagePixels` may take (8 bytes a pixel
+    and a megabyte, about 321 MB at 40 million), each picture's own still applying. PdfPig keeps a picture's decoded
+    bytes (a `Lazy` in `XObjectImage`) once it's been decoded, even when its PNG fails or the figure is too large to
+    keep, and the reader holds a page's pictures while it looks for figures or a scanned page's image. Without it, 20
+    overlapping pictures of the most pixels, each a small Flate stream of zeros, would hold about 6 GB at once. It
+    starts again at the next page, when the last page's pictures are let go: the first pictures on a page are read,
+    and those past what's left are left out.
   - **Why this beats a pre-scan:**
     - Every stream is decoded once.
     - PdfPig's 0.1.16 source sends all its reading's decodes through that provider: object streams, xref streams,
@@ -243,8 +250,10 @@ content is often the answer.
   - **The other filters:**
     - **RunLength** is the package's own too. It expands at most 128 times its input, but filters chain, so its input
       can be a Flate stream's output already near the cap. A check after decoding wouldn't bound it.
-    - **ASCIIHex and ASCII85** come from PdfPig and are counted after they return. ASCIIHex halves its input, and
-      ASCII85 at most quadruples it (its `z`).
+    - **ASCII85** is the package's own too, decoding as PdfPig's does (only space, CR and LF skipped, a `z` inside a
+      group an error, a last group of two to four characters). Its `z` makes four bytes of one, and after a Flate
+      stream already near the cap, a count after it returned would see four times the cap made first.
+    - **ASCIIHex** comes from PdfPig and is counted after it returns: it halves its input.
     - **CCITT** comes from PdfPig, once what it will make room for fits what's left: `ceil(Columns / 8)` bytes a row
       (`Columns` 1728 by default) times its rows, and its two rows of changes, 4 bytes a column each, in long
       arithmetic. Its rows are the picture's height when `/Rows` is 0 or missing, as PdfPig takes them (0 means "to
@@ -254,12 +263,13 @@ content is often the answer.
   - **Tests** (`PdfDecodingTests`):
     - a Flate bomb inside an object stream and one inside a page's content stream, both refused with the size message;
       a content stream whose dictionary says it's a picture, refused the same;
-    - an LZW bomb, and a RunLength stream chained after a Flate one;
+    - an LZW bomb, and a RunLength stream and an ASCII85 stream of `z` chained after a Flate one;
     - 512 MB of spaces packed to half a megabyte, refused at the default 100 MB;
     - a picture past its allowance left out with the document read, and one within it a figure while the document may
-      unpack only 64 KB;
+      unpack only 64 KB; on each of two pages, three of four pictures of the most pixels read and the last left out;
     - nothing decoded once past the cap or the deadline; CCITT's rows from the height, and none decoded without either;
-    - Flate and LZW, with each predictor and both `EarlyChange` values, decoding as PdfPig's own filters do.
+    - Flate and LZW, with each predictor and both `EarlyChange` values, and ASCII85, decoding as PdfPig's own filters
+      do.
   - **What's left:** anything else in PdfPig's own reading stays a known limit until PDFs are read in a process of
     their own with a memory cap (a child process, or AbpSandbox): the sturdy fix, left open below.
 
