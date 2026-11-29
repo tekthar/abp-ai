@@ -120,6 +120,9 @@ public class Document
     /// <summary>Pages read by a model that reads images (scanned pages, a picture).</summary>
     public int PagesFromImages { get; set; }
 
+    /// <summary>Its figures: a PDF's or Word file's pictures past the size that counts, or the picture it is.</summary>
+    public int Figures { get; set; }
+
     /// <summary>The embedding model its passages' vectors came from; null when none may embed them.</summary>
     public string? Model { get; set; }
 
@@ -157,6 +160,141 @@ public class DocumentPage
 
     /// <summary>Read by a model from the page's image.</summary>
     public bool FromImage { get; private set; }
+
+    /// <summary>A PDF page's size as it's shown (its crop box, turned as the page says), in points; null for other kinds.</summary>
+    public float? Width { get; set; }
+
+    public float? Height { get; set; }
+}
+
+/// <summary>
+/// A figure: a picture in a PDF or Word file past the size that counts, or a picture added on its own. Its image is kept
+/// in the documents store; a model that reads images says what kind it is, what it shows and the text inside it, and
+/// that becomes a passage of its own, so a search finds it and an answer cites it with its page.
+/// </summary>
+public class DocumentFigure
+{
+    protected DocumentFigure()
+    {
+    }
+
+    public DocumentFigure(Guid id, Guid documentId, int page, int number, string contentType)
+    {
+        Id = id;
+        DocumentId = documentId;
+        Page = page;
+        Number = number;
+        ContentType = contentType;
+    }
+
+    public Guid Id { get; private set; }
+
+    public Guid DocumentId { get; private set; }
+
+    /// <summary>The page it's on, from 1.</summary>
+    public int Page { get; private set; }
+
+    /// <summary>Its place among the document's figures, from 1.</summary>
+    public int Number { get; private set; }
+
+    /// <summary>How it's named: its caption's own label (<c>Figure 3</c>, <c>Table 2</c>, <c>شكل 1</c>), else <c>Figure</c> and its number.</summary>
+    public string Label { get; set; } = "";
+
+    /// <summary>Where it is on its page (x, y, width, height, from 0 to 1, from the top left); null when the file says no place (Word).</summary>
+    public float[]? Box { get; set; }
+
+    /// <summary>The document's own words for it: its caption, or a Word picture's alternative text.</summary>
+    public string? Caption { get; set; }
+
+    /// <summary>Its image's type: <c>image/png</c>, <c>image/jpeg</c>, <c>image/gif</c> or <c>image/webp</c>.</summary>
+    public string ContentType { get; private set; } = null!;
+
+    public long Size { get; set; }
+
+    /// <summary>What a model says it is: one of <see cref="FigureKinds"/>; null until it's described.</summary>
+    public string? Kind { get; set; }
+
+    /// <summary>What a model says it shows.</summary>
+    public string? Description { get; set; }
+
+    /// <summary>The text inside it, as a model read it.</summary>
+    public string? TextInside { get; set; }
+
+    /// <summary>The model that described it.</summary>
+    public string? DescribedBy { get; set; }
+
+    public DateTime? DescribedAt { get; set; }
+
+    /// <summary>Why it isn't described (no model may have it, it's too large to send), when it isn't.</summary>
+    public string? Problem { get; set; }
+
+    /// <summary>Its image's name in the documents store (beside the documents' own files, which are named by their ids).</summary>
+    public static string BlobOf(Guid documentId, Guid figureId) => $"figures/{documentId:N}/{figureId:N}";
+}
+
+/// <summary>The kinds a model gives a figure.</summary>
+public static class FigureKinds
+{
+    public const string Chart = "chart";
+    public const string Table = "table";
+    public const string Diagram = "diagram";
+    public const string Photo = "photo";
+    public const string Map = "map";
+    public const string Other = "other";
+
+    public static readonly IReadOnlyList<string> All = [Chart, Table, Diagram, Photo, Map, Other];
+
+    /// <summary>A kind as the package names it; <see cref="Other"/> for anything else.</summary>
+    public static string Of(string? kind) => All.FirstOrDefault(k => string.Equals(k, kind?.Trim(), StringComparison.OrdinalIgnoreCase)) ?? Other;
+}
+
+/// <summary>
+/// A person's note on a document: anchored to a page and, within it, to a range of its text (with the boxes it covers on
+/// a PDF page) or to a figure, with the words it's about as they were when it was written.
+/// </summary>
+public class DocumentNote
+{
+    protected DocumentNote()
+    {
+    }
+
+    public DocumentNote(Guid id, Guid documentId, int page, string text, Guid? authorId)
+    {
+        Id = id;
+        DocumentId = documentId;
+        Page = page;
+        Text = text;
+        AuthorId = authorId;
+    }
+
+    public Guid Id { get; private set; }
+
+    public Guid DocumentId { get; private set; }
+
+    public int Page { get; private set; }
+
+    /// <summary>Where in the page's text it's anchored (its start and length), when it's on text.</summary>
+    public int? Start { get; set; }
+
+    public int? Length { get; set; }
+
+    /// <summary>The boxes it covers on a PDF page, as a passage's (x, y, width, height, from 0 to 1, from the top left).</summary>
+    public float[]? Boxes { get; set; }
+
+    /// <summary>The figure it's on, when it's on one.</summary>
+    public Guid? FigureId { get; set; }
+
+    /// <summary>The words it's about, as they were.</summary>
+    public string? Quote { get; set; }
+
+    public string Text { get; set; } = null!;
+
+    /// <summary>Who wrote it; null once their name is forgotten.</summary>
+    public Guid? AuthorId { get; set; }
+
+    public DateTime CreatedAt { get; set; } = DateTime.UtcNow;
+
+    public DateTime? EditedAt { get; set; }
 }
 
 /// <summary>A passage of a page: what search ranks and an answer cites.</summary>
@@ -190,6 +328,20 @@ public class DocumentPassage
     public string? Heading { get; private set; }
 
     public string Text { get; private set; } = null!;
+
+    /// <summary>Where it is in its page's text: its first character and how many (null for a figure's passage).</summary>
+    public int? Start { get; set; }
+
+    public int? Length { get; set; }
+
+    /// <summary>
+    /// Where it is on a PDF page: rectangles, one a line, as (x, y, width, height) fours from 0 to 1 from the page's top
+    /// left as it's shown; a figure's passage has the figure's box. Null when the file says no place (text, Word, a model's reading).
+    /// </summary>
+    public float[]? Boxes { get; set; }
+
+    /// <summary>The figure it describes, for a figure's passage.</summary>
+    public Guid? FigureId { get; set; }
 
     /// <summary>The source's version it came from.</summary>
     public string? SourceVersion { get; set; }

@@ -24,8 +24,21 @@ public interface IDocumentsRights
     /// <summary>Whether the account may add documents to the scope (null: the site's own).</summary>
     Task<bool> MayAddAsync(Guid accountId, Guid? scopeId, CancellationToken cancellationToken);
 
-    /// <summary>Whether the account may rename, reclassify, read again and delete the scope's documents.</summary>
+    /// <summary>Whether the account may rename, reclassify, read again and delete the scope's documents, and edit or delete anyone's notes on them.</summary>
     Task<bool> MayManageAsync(Guid accountId, Guid? scopeId, CancellationToken cancellationToken);
+
+    /// <summary>
+    /// Whether the account may add notes to the scope's documents (it reads them too: a note is only asked for on a
+    /// document it may read). By default whoever may add documents there.
+    /// </summary>
+    Task<bool> MayNoteAsync(Guid accountId, Guid? scopeId, CancellationToken cancellationToken) => MayAddAsync(accountId, scopeId, cancellationToken);
+}
+
+/// <summary>People's names as the host knows them, for the notes' authors. The default knows none (the screens say "someone").</summary>
+public interface IDocumentsPeople
+{
+    /// <summary>The names of those of the accounts it knows.</summary>
+    Task<IReadOnlyDictionary<Guid, string>> NamesAsync(IReadOnlyCollection<Guid> accountIds, CancellationToken cancellationToken);
 }
 
 /// <summary>
@@ -61,6 +74,9 @@ public sealed record DocumentEvent(string Action, Guid DocumentId, Guid? ScopeId
 {
     /// <summary>What changed, for a change: <c>name</c>, <c>dataClass</c>.</summary>
     public IReadOnlyDictionary<string, string?>? Changes { get; init; }
+
+    /// <summary>The note, for a note's event.</summary>
+    public Guid? NoteId { get; init; }
 }
 
 public static class DocumentActions
@@ -71,6 +87,9 @@ public static class DocumentActions
     public const string Reindexed = "reindexed";
     public const string Ready = "ready";
     public const string Failed = "failed";
+    public const string Noted = "noted";
+    public const string NoteChanged = "note-changed";
+    public const string NoteDeleted = "note-deleted";
 }
 
 /// <summary>Told of every change, for the host's audit and its own caches. The default does nothing.</summary>
@@ -86,6 +105,12 @@ internal sealed class NoDocumentsRights : IDocumentsRights
     public Task<bool> MayAddAsync(Guid accountId, Guid? scopeId, CancellationToken cancellationToken) => Task.FromResult(false);
 
     public Task<bool> MayManageAsync(Guid accountId, Guid? scopeId, CancellationToken cancellationToken) => Task.FromResult(false);
+}
+
+internal sealed class NoDocumentsPeople : IDocumentsPeople
+{
+    public Task<IReadOnlyDictionary<Guid, string>> NamesAsync(IReadOnlyCollection<Guid> accountIds, CancellationToken cancellationToken) =>
+        Task.FromResult<IReadOnlyDictionary<Guid, string>>(new Dictionary<Guid, string>());
 }
 
 internal sealed class NoDocumentsFilter : IDocumentsFilter

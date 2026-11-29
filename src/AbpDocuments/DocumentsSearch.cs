@@ -1,5 +1,6 @@
 using System.Text;
 using AbpAi;
+using AbpDocuments.Reading;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
@@ -31,12 +32,19 @@ public sealed record SearchInput(string Query)
     public int Take { get; init; } = 8;
 }
 
-/// <summary>A passage found: its document, page, heading and text, its class, and how it ranked.</summary>
+/// <summary>
+/// A passage found: its document, page, heading and text, its class, and how it ranked; where it is (its range of the
+/// page's text, its boxes on a PDF page); and for a figure's passage, the figure.
+/// </summary>
 /// <param name="Score">Its reciprocal-rank score: higher is better.</param>
 /// <param name="MeaningRank">Its place by meaning (1 the nearest), or null when it wasn't among the nearest.</param>
 /// <param name="WordsRank">Its place by words, or null when its words didn't match.</param>
+/// <param name="Start">Its first character in the page's text; null for a figure's passage.</param>
+/// <param name="Boxes">Its rectangles on a PDF page (a figure's: the figure's), from 0 to 1 from the top left; empty when the file says no place.</param>
+/// <param name="FigureLabel">The figure's label (<c>Figure 3</c>), for a figure's passage.</param>
 public sealed record FoundPassage(Guid PassageId, Guid DocumentId, string DocumentName, string Kind, Guid? ScopeId, int Page, string? Heading, string Text,
-    string DataClass, double Score, int? MeaningRank, int? WordsRank, double? Distance);
+    string DataClass, double Score, int? MeaningRank, int? WordsRank, double? Distance, int? Start, int? Length, IReadOnlyList<DocumentBox> Boxes,
+    Guid? FigureId, string? FigureLabel);
 
 /// <summary>The passages, best first; how many others matched but are of a class not asked for; and what was left out of the search.</summary>
 public sealed record SearchResult(IReadOnlyList<FoundPassage> Passages, int Withheld, IReadOnlyList<string> Notes);
@@ -73,6 +81,7 @@ public class DocumentsSearch(DocumentsDb documentsDb, DocumentsService documents
         List<string> notes = [];
         return await documentsDb.RunAsync(async db =>
         {
+            await TuneAsync(db, cancellationToken);
             IQueryable<Document> readable = (await documents.ReadableAsync(db, accountId, cancellationToken)).Where(d => d.Status == DocumentStatuses.Ready
                 || (d.Passages > 0 && (d.Status == DocumentStatuses.Queued || d.Status == DocumentStatuses.Indexing || d.Status == DocumentStatuses.Waiting)));
             if (input.ScopeIds is { } scopes)
@@ -130,11 +139,7 @@ public class DocumentsSearch(DocumentsDb documentsDb, DocumentsService documents
                     continue;
                 }
 
-                near.AddRange((await passages.Where(p => p.Model == model && p.Embedding != null)
-                    .OrderBy(p => DocumentsSql.CosineDistance(p.Embedding!, q))
-                    .Take(DocumentsLimits.Candidates)
-                    .Select(p => new { p.Id, Distance = DocumentsSql.CosineDistance(p.Embedding!, q) })
-                    .ToListAsync(cancellationToken)).Select(x => (x.Id, x.Distance)));
+                near.AddRange(await Nearest(passages, model, q).ToListAsync(cancellationToken));
             }
 
             int r = 0;
@@ -167,14 +172,18 @@ public class DocumentsSearch(DocumentsDb documentsDb, DocumentsService documents
             var rows = await (from p in db.DocumentPassages
                               join d in asked on p.DocumentId equals d.Id
                               where top.Contains(p.Id)
-                              select new { p.Id, p.DocumentId, d.Name, d.Kind, d.ScopeId, p.Page, p.Heading, p.Text, d.DataClass })
+                              select new { p.Id, p.DocumentId, d.Name, d.Kind, d.ScopeId, p.Page, p.Heading, p.Text, d.DataClass, p.Start, p.Length, p.Boxes, p.FigureId })
                 .ToDictionaryAsync(x => x.Id, cancellationToken);
+            Guid[] figureIds = [.. rows.Values.Where(x => x.FigureId != null).Select(x => x.FigureId!.Value)];
+            Dictionary<Guid, string> labels = figureIds.Length == 0 ? []
+                : await db.DocumentFigures.AsNoTracking().Where(f => figureIds.Contains(f.Id)).ToDictionaryAsync(f => f.Id, f => f.Label, cancellationToken);
             List<FoundPassage> found = [.. merged.Where(m => rows.ContainsKey(m.Id)).Select(m =>
             {
                 var x = rows[m.Id];
                 bool meant = byMeaning.TryGetValue(m.Id, out var mr);
                 return new FoundPassage(x.Id, x.DocumentId, x.Name, x.Kind, x.ScopeId, x.Page, x.Heading, x.Text, x.DataClass, Math.Round(m.Score, 5),
-                    meant ? mr.Rank : null, byWords.TryGetValue(m.Id, out int wr) ? wr : null, meant ? Math.Round(mr.Distance, 4) : null);
+                    meant ? mr.Rank : null, byWords.TryGetValue(m.Id, out int wr) ? wr : null, meant ? Math.Round(mr.Distance, 4) : null,
+                    x.Start, x.Length, DocumentBox.Of(x.Boxes), x.FigureId, x.FigureId is { } f && labels.TryGetValue(f, out string? label) ? label : null);
             })];
 
             // What matched but wasn't asked for, counted by its words only: nothing of it is read or returned.
@@ -188,7 +197,31 @@ public class DocumentsSearch(DocumentsDb documentsDb, DocumentsService documents
             }
 
             return new SearchResult(found, withheld, notes);
-        }, cancellationToken: cancellationToken);
+        }, isTransactional: true, cancellationToken: cancellationToken);
+    }
+
+    /// <summary>
+    /// The passages of one model nearest a question's vector, as an HNSW index on that model's passages serves them: the
+    /// model's name and the vectors' size as constants in the SQL (<c>"Model" = '…'</c>, <c>::vector(N) &lt;=&gt; …</c>),
+    /// which is how the index is made (<see cref="DocumentsVectorIndexes"/>); exact when there's no index.
+    /// </summary>
+    internal static IQueryable<(Guid Id, double Distance)> Nearest(IQueryable<DocumentPassage> passages, string model, float[] q) =>
+        passages.Where(p => p.Model == EF.Constant(model) && p.Embedding != null)
+            .OrderBy(DocumentsSql.DistanceTo(q))
+            .Take(DocumentsLimits.Candidates)
+            .Select(DocumentsSql.IdAndDistanceTo(q));
+
+    /// <summary>
+    /// An HNSW index finds candidates first and the documents' rules keep some: it's asked for more of them than it
+    /// would give by itself, and on pgvector 0.8 or later it goes on until enough are kept.
+    /// </summary>
+    private static async Task TuneAsync(IDocumentsDbContext db, CancellationToken ct)
+    {
+        await db.Database.ExecuteSqlRawAsync($"SET LOCAL hnsw.ef_search = {DocumentsLimits.Candidates * 4}", ct);
+        if (await DocumentsVectorIndexes.IterativeScansAsync(db, ct))
+        {
+            await db.Database.ExecuteSqlRawAsync("SET LOCAL hnsw.iterative_scan = strict_order", ct);
+        }
     }
 }
 

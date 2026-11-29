@@ -1,7 +1,7 @@
 # 0003. Documents people add, read and searched, for more than one product
 
 - **Status:** Accepted
-- **Date:** 2026-11-27
+- **Date:** 2026-11-27; places, figures, notes, Word's pages and the vector index 2026-11-29 (0.12.0)
 
 ## Context
 
@@ -59,7 +59,7 @@ with the `vector` extension (pgvector).
 - **Text with its pages.** PdfPig reads a PDF's text layer page by page; lines in a clearly larger font than the
   page's body are its headings. A page with (almost) no text is scanned: its largest image goes to a model that reads
   images. OpenXML reads a Word file's paragraphs, its headings by style, its tables as rows, and starts a page at each
-  page break (a Word file keeps no other page numbers). Plain text is a page per form feed, else one page; Markdown's
+  page break, or where Word last laid out its pages when it saved them (see below). Plain text is a page per form feed, else one page; Markdown's
   `#` lines are its headings. A picture is one page read by the model.
 - **Images are read through AbpAi** (`IAi.CompleteAsync`, alias `DocumentsOptions.ReadAlias`, `read` by default), asked
   for the page's text as written, headings marked, in its own language, nothing added.
@@ -123,6 +123,10 @@ Under the host's prefix (`DocumentsHttpOptions.RoutePrefix`, `api/documents` by 
 | Read it again | `POST /{id}/reindex` | `MayManageAsync(scope)` |
 | Change its name or class | `PUT /{id}` | `MayManageAsync(scope)` |
 | Delete it | `DELETE /{id}` | `MayManageAsync(scope)`, or the one who added it |
+| A figure's picture | `GET /{id}/figures/{figureId}/image` | readable |
+| Its notes (`page`) | `GET /{id}/notes` | readable |
+| Add a note | `POST /{id}/notes` | readable and `MayNoteAsync(scope)` |
+| Change, delete a note | `PUT`, `DELETE /{id}/notes/{noteId}` | its author while `MayNoteAsync`, or `MayManageAsync(scope)` |
 | Search | `POST /search` | readable |
 | The site's kinds, limits and classes | `GET /settings` | anyone signed in |
 
@@ -144,19 +148,63 @@ images and PDFs inline, anything else as a download. Changes are told to the hos
 - which models read images and make vectors, by alias, and which data classes each may receive (AbpAi's admin);
 - an agent's tools, and how it cites.
 
+### Where things are, figures, notes (0.12.0)
+
+An answer should lead its reader to the exact place it came from, and documents hold charts, tables and photos whose
+content is often the answer.
+
+- **A passage keeps its place**: its range of its page's text (`Start`, `Length`; the passage's text is exactly that
+  range), and on a PDF page its rectangles, one a line, made from PdfPig's letters' boxes and kept as `real[]` fours:
+  x, y, width, height from 0 to 1, from the top left of the page as it's shown (its crop box within its media box,
+  turned as `/Rotate` says), which is the frame pdf.js's viewport draws in. A page keeps its size in points. Search
+  results and pages give them, so a viewer marks the passage on the page and scrolls to it.
+- **Figures.** A text PDF page's pictures that cover at least `MinFigureShare` of it (2%) with at least
+  `MinFigurePixels` each way (32), and a Word file's pictures shown at least half an inch each way, are figures: their
+  page, their box (none in Word, which keeps no layout), their image in the documents store
+  (`figures/{document}/{figure}`), and the document's own caption: on a PDF the nearest line above or below that starts
+  like one (`Figure`, `Fig.`, `Table`, `شكل`, `جدول`… and a number) and the lines it wraps onto; in Word the paragraph
+  after or before in Word's caption style (or starting like one), else the picture's alternative text. Its label is
+  the caption's (`Figure 3`, `شكل ٣`), else `Figure` and its number. A picture added on its own is its own figure, the
+  whole page. A figure read again keeps its id (by its page and number), so what anchors to it stays.
+- **Described by a model**, through AbpAi (`IAi.CompleteAsync`, alias `DescribeAlias`, `read` by default, purpose
+  `documents:describe`, the document's class, scope and adder): its kind (chart, table, diagram, photo, map, other),
+  what it shows and the text inside it, as JSON (held to a schema where the model follows one). Each is saved as it's
+  done; a limit leaves the document waiting and the next reading goes on from there; no model allowed leaves the rest
+  undescribed, each saying why, and the document's problem says how many. A picture's own description gives its page
+  its text in the same call. Each figure with a description or a caption is a passage of its own (heading its label
+  and kind, text its caption, description and the text in it, its box the figure's), embedded and searched with the
+  rest, so a question about a chart finds it.
+- **Notes by people**: on a page, anchored to a range of its text (with its boxes) or a figure, with the words quoted,
+  the author and the time. Readers of the document see them; who may add them is the host's
+  (`IDocumentsRights.MayNoteAsync`, by default whoever may add documents there); the author (while they may still note)
+  and the scope's managers change or delete them. Anchors are checked: the page, the range within its text, the figure
+  on that page. Names come from the host (`IDocumentsPeople`). Erasure takes the author's name from their notes; a
+  document's deletion takes its notes and figures.
+- **Word's pages as Word laid them out.** A Word file that Word saved has `w:lastRenderedPageBreak` where each page
+  began when it was last laid out; when there are any, they alone start pages (an empty page included), so a passage's
+  page is Word's. Without them, a page starts at each page break, as before.
+- **An HNSW index per model.** When an embedding model's passages are `VectorIndexFrom` (10,000) or more, the worker
+  (under `documents:models`) makes it one: `CREATE INDEX CONCURRENTLY … USING hnsw (("Embedding"::vector(N))
+  vector_cosine_ops) WHERE "Model" = '…'`, named by a hash of the model's name, made again if a stop left it invalid,
+  for vectors of at most 2,000 dimensions. The search writes the distance as pgvector's `<=>` with both sides cast to
+  `vector(N)` and the model's name as a constant, so the planner may use it; it asks for 200 candidates
+  (`hnsw.ef_search`) and, on pgvector 0.8 or later, scans on until enough pass the documents' rules
+  (`hnsw.iterative_scan`).
+
 ## Consequences
 
 - A product gets a document library, reading in the background and hybrid search by adding the modules, naming its
   rights, and giving AbpAi an embedding alias and a model that reads images.
 - Production's PostgreSQL needs the `vector` extension (pgvector 0.5 or later): the `pgvector/pgvector` images have it;
   Amazon RDS and Azure's flexible server offer it. This repository's tests run on a `pgvector/pgvector` image.
-- Search is exact, with no approximate index: right while a person's readable passages are some hundred thousand.
-  `cosine_distance` fails on vectors of different sizes, so a query never ranks two models' passages together: the
-  model's filter is in the same `WHERE` as the distance.
-- The next step is an HNSW index per model, partial and on an expression:
-  `CREATE INDEX … USING hnsw ((embedding::vector(N)) vector_cosine_ops) WHERE model = '…'`. The planner uses it only
-  when the query casts exactly the same way (`::vector(N)`, not a bare `::vector`), so the query's cast changes with it.
-- A Word file's pages are its page breaks, not the pages Word would lay out.
+- Search is exact until a model has enough passages for its HNSW index; then approximate, as HNSW is. The distance
+  fails on vectors of different sizes, so a query never ranks two models' passages together: the model's filter is in
+  the same `WHERE` as the distance.
+- The distance is Npgsql's expression for an operator it doesn't know (`PgUnknownBinaryExpression`, as
+  Pgvector.EntityFrameworkCore makes it), an internal API: a new Npgsql may want it changed.
+- A Word file saved by something other than Word may have no rendered breaks: its pages are its page breaks.
+- Documents read before 0.12.0 have no places, figures or Word pages as Word laid them out until they're read again.
+- A figure's description costs a model call; `MaxFigures` (100) caps them per document.
 
 ## Open
 

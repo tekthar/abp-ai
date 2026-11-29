@@ -227,7 +227,7 @@ public sealed class DocumentsTests : IAsyncLifetime
 
         // A reading past its time ends failed, its lock let go.
         _host.Get<Microsoft.Extensions.Options.IOptions<DocumentsOptions>>().Value.ReadTimeout = TimeSpan.FromMilliseconds(1);
-        DocumentInfo slow = await _host.AddAsync(Manager, North, "slow.pdf", TestFiles.Pdf(("Terms", ["Long reading."])));
+        DocumentInfo slow = await _host.AddAsync(Manager, North, "slow.pdf", TestFiles.Pdf([.. Enumerable.Range(1, 300).Select(i => ($"Terms {i}", new[] { "Long reading." }))]));
         await _host.ReadAllAsync();
         DocumentInfo failed = (await Documents.GetAsync(Contractor, slow.Id, default))!;
         Assert.Equal(DocumentStatuses.Failed, failed.Status);

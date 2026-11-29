@@ -44,8 +44,13 @@ public sealed class MyDocumentsRights : IDocumentsRights
 
     public Task<bool> MayAddAsync(Guid accountId, Guid? scopeId, CancellationToken ct) => ...;
     public Task<bool> MayManageAsync(Guid accountId, Guid? scopeId, CancellationToken ct) => ...;
+    // Optional: who adds notes (by default whoever may add documents there). Every reader sees them.
+    public Task<bool> MayNoteAsync(Guid accountId, Guid? scopeId, CancellationToken ct) => ...;
 }
 ```
+
+Notes show their authors' names when you give an `IDocumentsPeople` (`NamesAsync(ids)`); without one they're by
+"someone".
 
 `ReadableAsync` is asked on every call, for the account it acts for, and goes into the SQL. Rules beyond scopes go in an
 `IDocumentsFilter`, which narrows the documents' `IQueryable` and gets your own context, so it can reach your tables:
@@ -66,17 +71,20 @@ The API's caller is the signed-in user's id (`ICurrentUser.Id`); give an `IDocum
 
 ## 3. The models
 
-Documents use two AbpAi aliases:
+Documents use these AbpAi aliases:
 
 | Alias (`Documents:…`) | For | The model must |
 | --- | --- | --- |
-| `read` (`ReadAlias`) | scanned PDF pages and pictures | take images |
+| `read` (`ReadAlias`) | scanned PDF pages | take images |
+| `read` (`DescribeAlias`) | figures and pictures: their kind, what they show, the text in them | take images (and best follow a schema) |
 | `embeddings` (`EmbedAlias`) | passages, then questions | make embeddings |
 
 Set them in AbpAi's admin for the site, or for a scope. Each call carries the document's data class, so a connection
 that may not receive it isn't chosen:
 
-- no model may read a document's images: it fails, saying so;
+- no model may read a scanned page or a picture added alone: it fails, saying so;
+- no model may describe its figures: they're searched by their captions, each says why, and the document's problem says
+  how many;
 - no model may embed it: it's searched by its words only, and its problem says so.
 
 When the embedding alias leads to another model, documents are embedded again from their kept text within
@@ -85,7 +93,8 @@ When the embedding alias leads to another model, documents are embedded again fr
 Whoever adds a document files it at the default class (`DefaultDataClass`) or a stricter one. A less strict class lets
 its text go to more models, so it's for those who may manage the place (`MayManageAsync`), or the class route later.
 
-Usage shows the calls by purpose: `documents:read`, `documents:embed` and `documents:search`.
+Usage shows the calls by purpose: `documents:read`, `documents:describe`, `documents:embed` and `documents:search`.
+With AbpAi's demo model, a figure's description says it's a picture, with its caption.
 
 ## 4. Data classes
 
@@ -118,6 +127,9 @@ counted in `Withheld`, never returned.
 | `PollEvery` | 00:00:05 | How often a server looks for documents to read. |
 | `RetryWait`, `MaxRetryWait` | 00:01:00, 01:00:00 | The first wait after a limit or a busy model, doubling to the most. |
 | `Worker` | true | Whether this server reads documents. |
+| `MaxFigures` | 100 | The most figures one document keeps (each is a model call). |
+| `MinFigureShare`, `MinFigurePixels` | 0.02, 32 | How much of a PDF page a picture must cover, and its pixels each way, to be a figure. |
+| `VectorIndexFrom` | 10000 | The passages one embedding model needs for an HNSW index of its own (0: never). |
 
 ## 6. A host's own files
 
@@ -139,8 +151,8 @@ await documents.RemoveFromSourceAsync("attachments", fileId, ct);
 ## 7. Forgetting
 
 - `ForgetScopeAsync(scopeId)`: a purged scope's documents, passages and files.
-- `ForgetAccountAsync(accountId)`: for erasure. The documents stay, added by no one.
-- `NamesAccountAsync(accountId)`: whether a document still names the account, for an identity package's
+- `ForgetAccountAsync(accountId)`: for erasure. The documents and notes stay, by no one.
+- `NamesAccountAsync(accountId)`: whether a document or note still names the account, for an identity package's
   "account in use" check.
 
 ## 8. The API
@@ -152,10 +164,13 @@ Under `DocumentsHttpOptions.RoutePrefix` (`api/documents`), signed in:
 | `GET settings` | kinds, extensions, the most bytes and pages, the classes |
 | `GET ?scopeId=&all=&search=&status=&skip=&take=` | a scope's documents, or all the caller may read |
 | `POST` (multipart `file`, `scopeId`, `dataClass`) | adds a file |
-| `GET {id}`, `GET {id}/pages?from=&to=`, `GET {id}/file?download=` | a document, its pages' text, its file |
+| `GET {id}`, `GET {id}/pages?from=&to=`, `GET {id}/file?download=` | a document; its pages' text, sizes, passages' places and figures; its file |
+| `GET {id}/figures/{figureId}/image` | a figure's picture |
+| `GET {id}/notes?page=`, `POST {id}/notes`, `PUT {id}/notes/{noteId}`, `DELETE {id}/notes/{noteId}` | notes: read, add (`page`, `start`, `length`, `boxes`, `figureId`, `quote`, `text`), change, delete |
 | `PUT {id}` (`name`), `PUT {id}/class` (`dataClass`, sensitive) | renames, changes the class |
 | `POST {id}/reindex`, `DELETE {id}` | reads again, deletes |
 | `POST search` (`query`, `scopeIds`, `includeSite`, `documentIds`, `take`) | passages, best first |
 
-A document the caller may not read answers 404. Files are served `nosniff`: a PDF or picture inline for the browser's
+Places are 0 to 1 from the top left of the page as it's shown (pdf.js's viewport): `x * viewport.width`, and so on. A
+passage's `start` and `length` are its range of the page's `text`. A document the caller may not read answers 404. Files are served `nosniff`: a PDF or picture inline for the browser's
 own viewer, framed only by the site itself; anything else, or with `download`, as an attachment in a sandbox.

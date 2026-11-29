@@ -151,6 +151,53 @@ public sealed class HttpApiTests : IAsyncLifetime
         Assert.Equal(HttpStatusCode.NotFound, (await _http.SendAsync(As(Member, HttpMethod.Get, $"/api/files/docs/{doc.Id}"))).StatusCode);
     }
 
+    [Fact]
+    public async Task Pages_give_each_passages_place_and_figures_and_notes_follow_the_documents_rights()
+    {
+        HttpResponseMessage added = await Upload(Member, "report.pdf", TestFiles.PdfWithFigure());
+        DocumentInfo doc = (await added.Content.ReadFromJsonAsync<DocumentInfo>(Web))!;
+        DocumentsWorker worker = ActivatorUtilities.CreateInstance<DocumentsWorker>(_app!.Services);
+        for (int i = 0; i < 5 && await worker.RoundAsync(default); i++)
+        {
+        }
+
+        await worker.RoundAsync(default);
+
+        // A page: its size, each passage's range and boxes, its figure with its box and caption (no model described it here).
+        JsonElement pages = await (await _http.SendAsync(As(Member, HttpMethod.Get, $"/api/files/docs/{doc.Id}/pages?from=1&to=1"))).Content.ReadFromJsonAsync<JsonElement>();
+        JsonElement page = pages.GetProperty("pages")[0];
+        Assert.Equal(595, page.GetProperty("width").GetDouble());
+        JsonElement passage = page.GetProperty("passages").EnumerateArray().First(p => p.GetProperty("figureId").ValueKind == JsonValueKind.Null);
+        Assert.True(passage.GetProperty("length").GetInt32() > 0);
+        Assert.True(passage.GetProperty("boxes")[0].GetProperty("width").GetDouble() > 0);
+        JsonElement figure = page.GetProperty("figures")[0];
+        Assert.Equal(("Figure 1", "Figure 1: Sales by quarter"), (figure.GetProperty("label").GetString(), figure.GetProperty("caption").GetString()));
+        Assert.InRange(figure.GetProperty("box").GetProperty("y").GetDouble(), 0.28, 0.30);
+        string figureId = figure.GetProperty("id").GetString()!;
+
+        // Its image, as a picture nothing of a page runs in; an outsider's is none.
+        HttpResponseMessage image = await _http.SendAsync(As(Member, HttpMethod.Get, $"/api/files/docs/{doc.Id}/figures/{figureId}/image"));
+        Assert.Equal(("image/png", "inline"), (image.Content.Headers.ContentType!.MediaType, image.Content.Headers.ContentDisposition!.DispositionType));
+        Assert.Contains("sandbox", image.Headers.GetValues("Content-Security-Policy").Single());
+        Assert.Equal(HttpStatusCode.NotFound, (await _http.SendAsync(As(Outsider, HttpMethod.Get, $"/api/files/docs/{doc.Id}/figures/{figureId}/image"))).StatusCode);
+
+        // A note on the figure, read back, changed and deleted; an outsider neither sees nor adds one.
+        HttpResponseMessage noted = await _http.SendAsync(As(Member, HttpMethod.Post, $"/api/files/docs/{doc.Id}/notes",
+            JsonContent.Create(new { page = 1, figureId, text = "Q4 looks high." })));
+        Assert.Equal(HttpStatusCode.OK, noted.StatusCode);
+        string noteId = (await noted.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("id").GetString()!;
+        JsonElement notes = await (await _http.SendAsync(As(Member, HttpMethod.Get, $"/api/files/docs/{doc.Id}/notes?page=1"))).Content.ReadFromJsonAsync<JsonElement>();
+        Assert.True(notes.GetProperty("mayNote").GetBoolean());
+        Assert.Equal(figureId, notes.GetProperty("items")[0].GetProperty("figureId").GetString());
+        Assert.Equal(HttpStatusCode.OK, (await _http.SendAsync(As(Member, HttpMethod.Put, $"/api/files/docs/{doc.Id}/notes/{noteId}", JsonContent.Create(new { text = "Checked." })))).StatusCode);
+        Assert.Equal(HttpStatusCode.NotFound, (await _http.SendAsync(As(Outsider, HttpMethod.Get, $"/api/files/docs/{doc.Id}/notes"))).StatusCode);
+        Assert.Equal(HttpStatusCode.NotFound, (await _http.SendAsync(As(Outsider, HttpMethod.Post, $"/api/files/docs/{doc.Id}/notes",
+            JsonContent.Create(new { page = 1, text = "Hi." })))).StatusCode);
+        Assert.Equal(HttpStatusCode.BadRequest, (await _http.SendAsync(As(Member, HttpMethod.Post, $"/api/files/docs/{doc.Id}/notes",
+            JsonContent.Create(new { page = 9, text = "No such page." })))).StatusCode);
+        Assert.Equal(HttpStatusCode.NoContent, (await _http.SendAsync(As(Member, HttpMethod.Delete, $"/api/files/docs/{doc.Id}/notes/{noteId}"))).StatusCode);
+    }
+
     private static readonly JsonSerializerOptions Web = new(JsonSerializerDefaults.Web);
 }
 

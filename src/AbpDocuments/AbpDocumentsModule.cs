@@ -36,6 +36,8 @@ public class AbpDocumentsModule : AbpModule
         services.TryAddTransient<IDocumentsRights, NoDocumentsRights>();
         services.TryAddTransient<IDocumentsFilter, NoDocumentsFilter>();
         services.TryAddTransient<IDocumentsEvents, NoDocumentsEvents>();
+        services.TryAddTransient<IDocumentsPeople, NoDocumentsPeople>();
+        services.TryAddEnumerable(ServiceDescriptor.Transient<IAiDemoResponder, Reading.DocumentsDemoResponder>());
         services.AddTransient<IStoredFiles, DocumentsStoredFiles>();
         services.AddHostedService<DocumentsWorker>();
     }
@@ -61,6 +63,21 @@ public sealed class DocumentsStoredFiles(IServiceScopeFactory scopes) : IStoredF
             foreach ((Guid id, string sha) in page)
             {
                 yield return new StoredFile(DocumentsStore.Name, DocumentsStore.BlobOf(id), sha);
+            }
+
+            // The documents' figures' images: made again by reading the document, so a missing one isn't lost.
+            Guid[] ids = [.. page.Select(p => p.Id)];
+            List<(Guid Document, Guid Figure)> figures;
+            await using (AsyncServiceScope scope = scopes.CreateAsyncScope())
+            {
+                figures = await scope.ServiceProvider.GetRequiredService<DocumentsDb>().RunAsync(db => db.DocumentFigures.AsNoTracking()
+                    .Where(f => ids.Contains(f.DocumentId)).Select(f => new ValueTuple<Guid, Guid>(f.DocumentId, f.Id)).ToListAsync(cancellationToken),
+                    cancellationToken: cancellationToken);
+            }
+
+            foreach ((Guid document, Guid figure) in figures)
+            {
+                yield return new StoredFile(DocumentsStore.Name, DocumentFigure.BlobOf(document, figure), null, Replaceable: true);
             }
 
             if (page.Count < 1000)

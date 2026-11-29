@@ -12,7 +12,8 @@ namespace AbpDocuments;
 /// Every server's worker: each round, the documents to read (queued, or waiting whose time has come, or left mid-way by
 /// a server that stopped), each under its cluster lock (<c>documents:{id}</c>), so one server reads a document and the
 /// others skip it; and now and then, under <c>documents:models</c>, whether the embedding alias leads to another model,
-/// which embeds those documents again. Woken at once by an upload on this server.
+/// which embeds those documents again, and whether a model's passages are now many enough for an HNSW index of their own
+/// (<see cref="DocumentsVectorIndexes"/>). Woken at once by an upload on this server.
 /// </summary>
 public sealed class DocumentsWorker(IServiceScopeFactory scopes, DocumentsSignal signal, IClusterLocks locks, IOptions<DocumentsOptions> options,
     ILogger<DocumentsWorker> logger) : BackgroundService
@@ -138,6 +139,16 @@ public sealed class DocumentsWorker(IServiceScopeFactory scopes, DocumentsSignal
         {
             logger.LogInformation("The embedding model changed: {Count} documents are embedded again.", queued);
             signal.Notify();
+        }
+
+        try
+        {
+            await scope.ServiceProvider.GetRequiredService<DocumentsVectorIndexes>().EnsureAsync(cancellationToken);
+        }
+        catch (Exception e) when (e is not OperationCanceledException)
+        {
+            // pgvector without HNSW (before 0.5), or a build that failed: search stays exact, and the next check tries again.
+            logger.LogWarning(e, "A vector index couldn't be made; search by meaning stays exact.");
         }
     }
 }

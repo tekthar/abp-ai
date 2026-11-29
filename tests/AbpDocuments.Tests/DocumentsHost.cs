@@ -25,6 +25,8 @@ public sealed class TestDb(DbContextOptions<TestDb> options) : AbpDbContext<Test
     public DbSet<Document> Documents => Set<Document>();
     public DbSet<DocumentPage> DocumentPages => Set<DocumentPage>();
     public DbSet<DocumentPassage> DocumentPassages => Set<DocumentPassage>();
+    public DbSet<DocumentFigure> DocumentFigures => Set<DocumentFigure>();
+    public DbSet<DocumentNote> DocumentNotes => Set<DocumentNote>();
     public DbSet<AiConnection> AiConnections => Set<AiConnection>();
     public DbSet<AiAlias> AiAliases => Set<AiAlias>();
     public DbSet<AiLimit> AiLimits => Set<AiLimit>();
@@ -79,6 +81,9 @@ public sealed class TestRights(Volo.Abp.Uow.IUnitOfWorkManager units) : IDocumen
 
     public ConcurrentDictionary<(Guid, Guid?), bool> Manages { get; } = new();
 
+    /// <summary>Who may note where; unset, whoever may add (the package's default).</summary>
+    public ConcurrentDictionary<(Guid, Guid?), bool> Notes { get; } = new();
+
     public Task<DocumentsReach> ReadableAsync(Guid accountId, CancellationToken cancellationToken)
     {
         InUnit();
@@ -96,6 +101,21 @@ public sealed class TestRights(Volo.Abp.Uow.IUnitOfWorkManager units) : IDocumen
         InUnit();
         return Task.FromResult(Manages.TryGetValue((accountId, scopeId), out bool may) && may);
     }
+
+    public Task<bool> MayNoteAsync(Guid accountId, Guid? scopeId, CancellationToken cancellationToken)
+    {
+        InUnit();
+        return Notes.TryGetValue((accountId, scopeId), out bool may) ? Task.FromResult(may) : MayAddAsync(accountId, scopeId, cancellationToken);
+    }
+}
+
+/// <summary>The host's people: names for some accounts.</summary>
+public sealed class TestPeople : IDocumentsPeople
+{
+    public ConcurrentDictionary<Guid, string> Names { get; } = new();
+
+    public Task<IReadOnlyDictionary<Guid, string>> NamesAsync(IReadOnlyCollection<Guid> accountIds, CancellationToken cancellationToken) =>
+        Task.FromResult<IReadOnlyDictionary<Guid, string>>(accountIds.Where(Names.ContainsKey).ToDictionary(id => id, id => Names[id]));
 }
 
 /// <summary>The host's rule beyond scopes: a document on a restricted record is only its reader's, as an EXISTS against the host's table.</summary>
@@ -157,6 +177,8 @@ public sealed class DocumentsTestModule : AbpModule
         context.Services.Replace(ServiceDescriptor.Singleton<IAiRights, EveryoneAdmins>());
         context.Services.AddTransient<IAiProvider, SizedEmbedder>();
         context.Services.AddSingleton<SourceFiles>();
+        context.Services.AddSingleton<TestPeople>();
+        context.Services.Replace(ServiceDescriptor.Transient<IDocumentsPeople>(sp => sp.GetRequiredService<TestPeople>()));
         context.Services.AddSingleton<IDocumentSource>(sp => sp.GetRequiredService<SourceFiles>());
         Configure<DocumentsOptions>(o =>
         {

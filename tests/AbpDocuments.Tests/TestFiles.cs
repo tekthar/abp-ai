@@ -2,6 +2,9 @@ using System.IO.Compression;
 using DocumentFormat.OpenXml;
 using DocumentFormat.OpenXml.Packaging;
 using DocumentFormat.OpenXml.Wordprocessing;
+using A = DocumentFormat.OpenXml.Drawing;
+using DW = DocumentFormat.OpenXml.Drawing.Wordprocessing;
+using PIC = DocumentFormat.OpenXml.Drawing.Pictures;
 using UglyToad.PdfPig.Content;
 using UglyToad.PdfPig.Core;
 using UglyToad.PdfPig.Fonts.Standard14Fonts;
@@ -29,6 +32,30 @@ internal static class TestFiles
             }
         }
 
+        return builder.Build();
+    }
+
+    /// <summary>
+    /// An A4 PDF page with a heading, a line of text, a chart's picture (200 by 150 points, at 100, 450 from the bottom
+    /// left) with its caption under it, and a small logo that isn't a figure.
+    /// </summary>
+    public static byte[] PdfWithFigure(string caption = "Figure 1: Sales by quarter", string? captionGoesOn = null)
+    {
+        PdfDocumentBuilder builder = new();
+        PdfDocumentBuilder.AddedFont font = builder.AddStandard14Font(Standard14Font.Helvetica);
+        PdfPageBuilder page = builder.AddPage(UglyToad.PdfPig.Content.PageSize.A4);
+        page.AddText("Quarterly report", 22, new PdfPoint(40, 780), font);
+        page.AddText("Sales grew in every quarter of 2026.", 11, new PdfPoint(40, 740), font);
+        page.AddPng(Png(64), new PdfRectangle(100, 450, 300, 600));
+        page.AddText(caption, 10, new PdfPoint(100, 430), font);
+        if (captionGoesOn is not null)
+        {
+            page.AddText(captionGoesOn, 10, new PdfPoint(100, 418), font);
+        }
+
+        // The next paragraph right under the caption, as a browser prints it: not part of the caption.
+        page.AddText("The market expects the same next year.", 11, new PdfPoint(40, 402), font);
+        page.AddPng(Png(8), new PdfRectangle(540, 800, 560, 820));
         return builder.Build();
     }
 
@@ -70,6 +97,66 @@ internal static class TestFiles
         return stream.ToArray();
     }
 
+    /// <summary>A Word file with a heading, a picture shown 2 inches wide, a caption in Word's caption style under it, and text after.</summary>
+    public static byte[] WordWithFigure(string caption = "Figure 1: Sales by quarter", string? alt = null, bool styled = true)
+    {
+        using MemoryStream stream = new();
+        using (WordprocessingDocument doc = WordprocessingDocument.Create(stream, WordprocessingDocumentType.Document))
+        {
+            MainDocumentPart main = doc.AddMainDocumentPart();
+            StyleDefinitionsPart styles = main.AddNewPart<StyleDefinitionsPart>();
+            styles.Styles = new Styles(
+                new Style(new StyleName { Val = "heading 1" }) { StyleId = "Heading1", Type = StyleValues.Paragraph },
+                new Style(new StyleName { Val = "caption" }) { StyleId = "Beschriftung", Type = StyleValues.Paragraph });
+            ImagePart image = main.AddImagePart(ImagePartType.Png);
+            using (MemoryStream png = new(Png(64)))
+            {
+                image.FeedData(png);
+            }
+
+            main.Document = new DocumentFormat.OpenXml.Wordprocessing.Document(new Body(
+                new Paragraph(new ParagraphProperties(new ParagraphStyleId { Val = "Heading1" }), new Run(new Text("Report"))),
+                new Paragraph(new Run(new Text("Sales grew in 2026."))),
+                new Paragraph(new Run(Picture(main.GetIdOfPart(image), 1_828_800, 1_371_600, alt))),
+                new Paragraph(new ParagraphProperties(new ParagraphStyleId { Val = styled ? "Beschriftung" : "Normal" }), new Run(new Text(caption))),
+                new Paragraph(new Run(new Text("After the figure.")))));
+        }
+
+        return stream.ToArray();
+    }
+
+    /// <summary>
+    /// A Word file as Word saves it, its pages where it last laid them out (w:lastRenderedPageBreak): one, a page break
+    /// then two, a page with nothing read on it, then four.
+    /// </summary>
+    public static byte[] WordRendered()
+    {
+        using MemoryStream stream = new();
+        using (WordprocessingDocument doc = WordprocessingDocument.Create(stream, WordprocessingDocumentType.Document))
+        {
+            MainDocumentPart main = doc.AddMainDocumentPart();
+            main.Document = new DocumentFormat.OpenXml.Wordprocessing.Document(new Body(
+                new Paragraph(new Run(new Text("One.")), new Run(new Break { Type = BreakValues.Page })),
+                new Paragraph(new Run(new LastRenderedPageBreak(), new Text("Two, on the second page."))),
+                new Paragraph(new Run(new LastRenderedPageBreak())),
+                new Paragraph(new Run(new LastRenderedPageBreak(), new Text("Four, on the fourth page.")))));
+        }
+
+        return stream.ToArray();
+    }
+
+    private static Drawing Picture(string relationshipId, long cx, long cy, string? alt) =>
+        new(new DW.Inline(
+            new DW.Extent { Cx = cx, Cy = cy },
+            new DW.DocProperties { Id = 1U, Name = "Picture 1", Description = alt },
+            new A.Graphic(new A.GraphicData(
+                new PIC.Picture(
+                    new PIC.NonVisualPictureProperties(new PIC.NonVisualDrawingProperties { Id = 0U, Name = "chart.png" }, new PIC.NonVisualPictureDrawingProperties()),
+                    new PIC.BlipFill(new A.Blip { Embed = relationshipId }, new A.Stretch(new A.FillRectangle())),
+                    new PIC.ShapeProperties(new A.Transform2D(new A.Offset { X = 0, Y = 0 }, new A.Extents { Cx = cx, Cy = cy }),
+                        new A.PresetGeometry { Preset = A.ShapeTypeValues.Rectangle })))
+            { Uri = "http://schemas.openxmlformats.org/drawingml/2006/picture" })));
+
     /// <summary>A zip that isn't a Word file.</summary>
     public static byte[] Zip()
     {
@@ -83,10 +170,9 @@ internal static class TestFiles
         return stream.ToArray();
     }
 
-    /// <summary>An 8×8 grey PNG, made here (IHDR, a zlib IDAT, IEND, each with its CRC).</summary>
-    public static byte[] Png()
+    /// <summary>A grey PNG of so many pixels each way (8 by default), made here (IHDR, a zlib IDAT, IEND, each with its CRC).</summary>
+    public static byte[] Png(int size = 8)
     {
-        const int size = 8;
         using MemoryStream raw = new();
         for (int y = 0; y < size; y++)
         {
@@ -106,7 +192,7 @@ internal static class TestFiles
 
         using MemoryStream png = new();
         png.Write([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]);
-        Chunk(png, "IHDR", [0, 0, 0, size, 0, 0, 0, size, 8, 2, 0, 0, 0]);
+        Chunk(png, "IHDR", [0, 0, 0, (byte)size, 0, 0, 0, (byte)size, 8, 2, 0, 0, 0]);
         Chunk(png, "IDAT", packed.ToArray());
         Chunk(png, "IEND", []);
         return png.ToArray();

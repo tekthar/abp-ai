@@ -3,6 +3,7 @@ using System.Linq.Expressions;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Query.SqlExpressions;
 using Microsoft.EntityFrameworkCore.Storage;
+using Npgsql.EntityFrameworkCore.PostgreSQL.Query.Expressions.Internal;
 using Volo.Abp.Data;
 using Volo.Abp.DependencyInjection;
 using Volo.Abp.EntityFrameworkCore;
@@ -23,10 +24,15 @@ public interface IDocumentsDbContext : IEfCoreDbContext
     DbSet<DocumentPage> DocumentPages { get; }
 
     DbSet<DocumentPassage> DocumentPassages { get; }
+
+    DbSet<DocumentFigure> DocumentFigures { get; }
+
+    DbSet<DocumentNote> DocumentNotes { get; }
 }
 
 /// <summary>The tables' names, for a host that wants its own.</summary>
-public sealed record DocumentsTables(string Documents = "documents", string Pages = "pages", string Passages = "passages");
+public sealed record DocumentsTables(string Documents = "documents", string Pages = "pages", string Passages = "passages", string Figures = "figures",
+    string Notes = "notes");
 
 /// <summary>The package's model: <c>builder.ConfigureDocuments()</c> in a host context's <c>OnModelCreating</c>.</summary>
 public static class DocumentsModel
@@ -73,6 +79,37 @@ public static class DocumentsModel
             b.HasOne<Document>().WithMany().HasForeignKey(p => p.DocumentId).OnDelete(DeleteBehavior.Cascade);
         });
 
+        builder.Entity<DocumentFigure>(b =>
+        {
+            b.ToTable(tables.Figures, schema);
+            b.HasKey(f => f.Id);
+            b.Property(f => f.Id).ValueGeneratedNever();
+            b.HasIndex(f => new { f.DocumentId, f.Page, f.Number });
+            b.Property(f => f.Label).HasMaxLength(100).IsRequired();
+            b.Property(f => f.Box).HasColumnType("real[]");
+            b.Property(f => f.Caption).HasMaxLength(DocumentsLimits.CaptionLength);
+            b.Property(f => f.ContentType).HasMaxLength(64).IsRequired();
+            b.Property(f => f.Kind).HasMaxLength(16);
+            b.Property(f => f.Description).HasMaxLength(DocumentsLimits.DescriptionLength);
+            b.Property(f => f.TextInside).HasMaxLength(DocumentsLimits.DescriptionLength);
+            b.Property(f => f.DescribedBy).HasMaxLength(256);
+            b.Property(f => f.Problem).HasMaxLength(500);
+            b.HasOne<Document>().WithMany().HasForeignKey(f => f.DocumentId).OnDelete(DeleteBehavior.Cascade);
+        });
+
+        builder.Entity<DocumentNote>(b =>
+        {
+            b.ToTable(tables.Notes, schema);
+            b.HasKey(n => n.Id);
+            b.Property(n => n.Id).ValueGeneratedNever();
+            b.HasIndex(n => new { n.DocumentId, n.Page });
+            b.HasIndex(n => n.AuthorId);
+            b.Property(n => n.Boxes).HasColumnType("real[]");
+            b.Property(n => n.Quote).HasMaxLength(DocumentsLimits.QuoteLength);
+            b.Property(n => n.Text).HasMaxLength(DocumentsLimits.NoteLength).IsRequired();
+            b.HasOne<Document>().WithMany().HasForeignKey(n => n.DocumentId).OnDelete(DeleteBehavior.Cascade);
+        });
+
         builder.Entity<DocumentPassage>(b =>
         {
             b.ToTable(tables.Passages, schema);
@@ -86,20 +123,25 @@ public static class DocumentsModel
             b.Property(p => p.SourceVersion).HasMaxLength(128);
             b.Property(p => p.Model).HasMaxLength(256);
             b.Property(p => p.Embedding).HasColumnType("real[]");
+            b.Property(p => p.Boxes).HasColumnType("real[]");
             b.Property(p => p.Search).HasColumnType("tsvector").HasComputedColumnSql(SearchSql, stored: true);
             b.HasIndex(p => p.Search).HasMethod("GIN");
             b.HasOne<Document>().WithMany().HasForeignKey(p => p.DocumentId).OnDelete(DeleteBehavior.Cascade);
         });
 
-        builder.HasDbFunction(typeof(DocumentsSql).GetMethod(nameof(DocumentsSql.CosineDistance))!)
-            .HasTranslation(args => new SqlFunctionExpression(
-                "cosine_distance",
-                [AsVector(args[0]), AsVector(args[1])],
-                nullable: true,
-                argumentsPropagateNullability: [true, true],
-                typeof(double),
-                new DoubleTypeMapping("double precision", DbType.Double)));
+        // pgvector's cosine distance operator (<=>), which an HNSW index with vector_cosine_ops serves: both sides cast
+        // to vector, or to vector(N) when the size is given as a constant, as the index on a model's passages is made.
+        builder.HasDbFunction(typeof(DocumentsSql).GetMethod(nameof(DocumentsSql.CosineDistance), [typeof(float[]), typeof(float[])])!)
+            .HasTranslation(args => Distance(args[0], args[1], null));
+        builder.HasDbFunction(typeof(DocumentsSql).GetMethod(nameof(DocumentsSql.CosineDistance), [typeof(float[]), typeof(float[]), typeof(int)])!)
+            .HasTranslation(args => Distance(args[0], args[1], args[2] is SqlConstantExpression { Value: int n } && n > 0 ? n : null));
     }
+
+    // Npgsql's own expression for an operator it doesn't know (pgvector's), as Pgvector.EntityFrameworkCore makes it.
+#pragma warning disable EF1001
+    private static PgUnknownBinaryExpression Distance(SqlExpression a, SqlExpression b, int? dimensions) =>
+        new(AsVector(a, dimensions), AsVector(b, dimensions), "<=>", typeof(double), new DoubleTypeMapping("double precision", DbType.Double));
+#pragma warning restore EF1001
 
     /// <summary>
     /// A passage's words: its heading (weighted A) and its text, each in the <c>simple</c> (codes, numbers, names),
@@ -114,16 +156,16 @@ public static class DocumentsModel
         return $"(to_tsvector('simple'::regconfig, {plain}) || to_tsvector('english'::regconfig, {column}) || to_tsvector('arabic'::regconfig, {plain}))";
     }
 
-    private static SqlExpression AsVector(SqlExpression operand) =>
-        new SqlUnaryExpression(ExpressionType.Convert, operand, typeof(float[]), VectorCast.Instance);
+    private static SqlExpression AsVector(SqlExpression operand, int? dimensions) =>
+        new SqlUnaryExpression(ExpressionType.Convert, operand, typeof(float[]), dimensions is { } n ? new VectorCast($"vector({n})") : VectorCast.Instance);
 
-    /// <summary>The type a <c>real[]</c> is compared as: pgvector's <c>vector</c>, for a cast in SQL only.</summary>
+    /// <summary>The type a <c>real[]</c> is compared as: pgvector's <c>vector</c> (or <c>vector(N)</c>), for a cast in SQL only.</summary>
     private sealed class VectorCast : RelationalTypeMapping
     {
-        public static readonly VectorCast Instance = new();
+        public static readonly VectorCast Instance = new("vector");
 
-        private VectorCast()
-            : base("vector", typeof(float[]))
+        public VectorCast(string storeType)
+            : base(storeType, typeof(float[]))
         {
         }
 
@@ -142,6 +184,43 @@ public static class DocumentsSql
     /// <summary>pgvector's cosine distance between two vectors kept as <c>real[]</c> (0 the same, 2 opposite). Both must be one size.</summary>
     public static double CosineDistance(float[] a, float[] b) =>
         throw new InvalidOperationException("CosineDistance runs in the database, in a query.");
+
+    /// <summary>
+    /// The same, both cast to <c>vector(dimensions)</c> when the size is a constant in the query's expression (a
+    /// captured variable becomes a parameter, and the cast is a bare <c>vector</c>): <see cref="DistanceTo"/> makes it
+    /// so. That is the cast an HNSW index on that size's vectors is made with, so the planner may use it.
+    /// </summary>
+    public static double CosineDistance(float[] a, float[] b, int dimensions) =>
+        throw new InvalidOperationException("CosineDistance runs in the database, in a query.");
+
+    /// <summary>
+    /// A passage's distance to a vector, its size a constant in the SQL (<c>::vector(N) &lt;=&gt; @q::vector(N)</c>) and
+    /// the vector a parameter: for an <c>OrderBy</c> an HNSW index serves.
+    /// </summary>
+    public static Expression<Func<DocumentPassage, double>> DistanceTo(float[] vector) => WithSize<Func<DocumentPassage, double>>(
+        (p, v, n) => CosineDistance(p.Embedding!, v, n), vector);
+
+    /// <summary>A passage's id and its distance to a vector, as <see cref="DistanceTo"/>, for a <c>Select</c>.</summary>
+    public static Expression<Func<DocumentPassage, (Guid Id, double Distance)>> IdAndDistanceTo(float[] vector) =>
+        WithSize<Func<DocumentPassage, (Guid, double)>>((p, v, n) => new ValueTuple<Guid, double>(p.Id, CosineDistance(p.Embedding!, v, n)), vector);
+
+    private static Expression<T> WithSize<T>(LambdaExpression shape, float[] vector)
+    {
+        Expression<Func<float[]>> captured = () => vector;
+        Expression body = new Swap(shape.Parameters[1], captured.Body).Visit(new Swap(shape.Parameters[2], Expression.Constant(vector.Length)).Visit(shape.Body));
+        return Expression.Lambda<T>(body, shape.Parameters[0]);
+    }
+
+    private static Expression<T> WithSize<T>(Expression<Func<DocumentPassage, float[], int, double>> shape, float[] vector) where T : Delegate =>
+        WithSize<T>((LambdaExpression)shape, vector);
+
+    private static Expression<T> WithSize<T>(Expression<Func<DocumentPassage, float[], int, (Guid, double)>> shape, float[] vector) where T : Delegate =>
+        WithSize<T>((LambdaExpression)shape, vector);
+
+    private sealed class Swap(ParameterExpression from, Expression to) : ExpressionVisitor
+    {
+        protected override Expression VisitParameter(ParameterExpression node) => node == from ? to : base.VisitParameter(node);
+    }
 }
 
 /// <summary>Arabic in one form for search: no diacritics or tatweel, one alef, yaa for alef maqsura, haa for taa marbuta.</summary>

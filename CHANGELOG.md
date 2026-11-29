@@ -6,6 +6,32 @@ All notable changes to AbpAi are written here. The format follows
 
 ## [Unreleased]
 
+AbpDocuments: where things are, figures, notes. AbpAi's own packages are unchanged. Documents read before this keep
+working; read them again for places and figures. A host adds a migration (two tables, columns on three).
+
+### Added
+
+- **Where each passage is**: its range of its page's text, and on a PDF page its rectangles (from PdfPig's letters, 0
+  to 1 from the page's top left as shown); pages give their size. Search results (`Start`, `Length`, `Boxes`,
+  `FigureId`, `FigureLabel`) and pages (`Passages`, `Figures`, `Width`, `Height`) return them.
+- **Figures**: a PDF's pictures past a size and a Word file's pictures, with the document's own caption (Word's caption
+  style, or a line that starts like one, in English or Arabic) and its label; their images in the documents store
+  (`GET {id}/figures/{figureId}/image`). A picture added alone is its own figure.
+- **Figures described by a model** through AbpAi (`DescribeAlias`, `read` by default; purpose `documents:describe`; the
+  document's class): kind, what it shows, the text inside. Each figure is a passage of its own. A limit leaves the
+  document waiting and it goes on from where it was. The package answers the demo model's describing calls.
+- **Notes** on a page, a range of its text or a figure: `GET/POST {id}/notes`, `PUT/DELETE {id}/notes/{noteId}`;
+  `IDocumentsRights.MayNoteAsync` (by default whoever may add), `IDocumentsPeople` for authors' names, note events.
+- **An HNSW index per embedding model** once it has `VectorIndexFrom` passages (10,000), made concurrently by the
+  worker; the search's cast matches it (`DocumentsSql.DistanceTo`).
+
+### Changed
+
+- A passage's text is exactly its range of the page (lines inside a paragraph keep their line breaks).
+- A Word file saved by Word has Word's own pages (`w:lastRenderedPageBreak`), empty ones too.
+- The vector distance is pgvector's `<=>` operator (the same cosine distance), cast to `vector(N)` when the size is known.
+- Describing figures has a run's time of its own; `ReadTimeout` covers reading the file.
+
 ## [0.11.0] - 2026-11-29
 
 Two new packages; AbpAi's own are unchanged.

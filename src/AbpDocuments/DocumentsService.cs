@@ -1,5 +1,6 @@
 using System.Security.Cryptography;
 using AbpAi;
+using AbpDocuments.Reading;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Options;
 using Volo.Abp;
@@ -24,6 +25,7 @@ public sealed record DocumentInfo(
     int Pages,
     int Passages,
     int PagesFromImages,
+    int Figures,
     Guid? AddedBy,
     DateTime AddedAt,
     DateTime? ReadAt,
@@ -33,7 +35,7 @@ public sealed record DocumentInfo(
     bool Hidden)
 {
     internal static DocumentInfo Of(Document d) => new(d.Id, d.ScopeId, d.Name, d.Kind, DocumentKinds.Named(d.Kind)?.ContentType ?? "application/octet-stream",
-        d.Size, d.DataClass, d.Status, d.Problem, d.RetryAt, d.Pages, d.Passages, d.PagesFromImages, d.AddedBy, d.AddedAt, d.ReadAt, d.Source,
+        d.Size, d.DataClass, d.Status, d.Problem, d.RetryAt, d.Pages, d.Passages, d.PagesFromImages, d.Figures, d.AddedBy, d.AddedAt, d.ReadAt, d.Source,
         d.OwnerKind, d.OwnerId, d.Hidden);
 }
 
@@ -60,8 +62,43 @@ public sealed record DocumentsQuery
 /// <summary>A page of documents and how many there are in all.</summary>
 public sealed record DocumentsList(IReadOnlyList<DocumentInfo> Items, int Total);
 
-/// <summary>A page's text as read.</summary>
-public sealed record DocumentPageText(int Number, string Text, bool FromImage);
+/// <summary>
+/// A page's text as read, its size as it's shown (a PDF page's, in points), where each of its passages is (what an
+/// answer cites: its range of the text and its boxes on the page) and its figures.
+/// </summary>
+public sealed record DocumentPageText(int Number, string Text, bool FromImage, float? Width, float? Height, IReadOnlyList<DocumentPassagePlace> Passages,
+    IReadOnlyList<DocumentFigureInfo> Figures);
+
+/// <summary>Where a passage is: its range of the page's text (null for a figure's), its boxes on a PDF page, and the figure it describes.</summary>
+public sealed record DocumentPassagePlace(Guid Id, int Ordinal, int? Start, int? Length, IReadOnlyList<DocumentBox> Boxes, Guid? FigureId);
+
+/// <summary>
+/// A figure as people see it: its page and number, its label, its box on a PDF page (null for Word's), the document's
+/// caption, and what a model said of it (its kind, what it shows, the text inside), which model and when; or why not.
+/// </summary>
+public sealed record DocumentFigureInfo(Guid Id, int Page, int Number, string Label, DocumentBox? Box, string? Caption, string ContentType,
+    string? Kind, string? Description, string? TextInside, string? DescribedBy, DateTime? DescribedAt, string? Problem)
+{
+    internal static DocumentFigureInfo Of(DocumentFigure f) => new(f.Id, f.Page, f.Number, f.Label, DocumentBox.One(f.Box), f.Caption, f.ContentType,
+        f.Kind, f.Description, f.TextInside, f.DescribedBy, f.DescribedAt, f.Problem);
+}
+
+/// <summary>A figure's image to send.</summary>
+public sealed record DocumentFigureImage(byte[] Bytes, string ContentType, string Name);
+
+/// <summary>
+/// Where a note is: its page, and within it a range of the page's text (with the boxes it covers on a PDF page) or a
+/// figure, with the words it's about.
+/// </summary>
+public sealed record DocumentNoteAnchor(int Page, int? Start = null, int? Length = null, IReadOnlyList<DocumentBox>? Boxes = null, Guid? FigureId = null,
+    string? Quote = null);
+
+/// <summary>A note as its readers see it: its anchor, its words, who wrote it and when, and whether the reader may change it.</summary>
+public sealed record DocumentNoteInfo(Guid Id, Guid DocumentId, int Page, int? Start, int? Length, IReadOnlyList<DocumentBox> Boxes, Guid? FigureId,
+    string? Quote, string Text, Guid? AuthorId, string? AuthorName, DateTime CreatedAt, DateTime? EditedAt, bool MayChange);
+
+/// <summary>A document's notes (of a page, or all), oldest first, and whether the reader may add one.</summary>
+public sealed record DocumentNotes(IReadOnlyList<DocumentNoteInfo> Items, bool MayNote);
 
 /// <summary>A document's pages from <c>From</c> to <c>To</c>, of all it has.</summary>
 public sealed record DocumentPages(DocumentInfo Document, int From, int To, IReadOnlyList<DocumentPageText> Pages);
@@ -97,7 +134,8 @@ public sealed class DocumentsStore
 
 /// <summary>
 /// Documents for people and for the host: adding a file (checked by its bytes), listing what someone may read, a
-/// document's pages and file, changing its name or class, reading it again, deleting it; and for the host, its own files
+/// document's pages, figures and file, changing its name or class, reading it again, deleting it, people's notes on it;
+/// and for the host, its own files
 /// read in place, hiding them, and forgetting a scope or an account. Every call for a person names the account it acts
 /// for and goes through the host's rights and filter.
 /// </summary>
@@ -106,6 +144,7 @@ public class DocumentsService(
     IDocumentsRights rights,
     IDocumentsFilter filter,
     IDocumentsEvents events,
+    IDocumentsPeople people,
     IBlobContainer<DocumentsStore> blobs,
     IEnumerable<IDocumentSource> sources,
     DocumentsSignal signal,
@@ -246,11 +285,23 @@ public class DocumentsService(
             int last = Math.Max(1, d.Pages);
             int first = Math.Clamp(from, 1, last);
             int end = Math.Clamp(to < first ? first : to, first, Math.Min(last, first + DocumentsLimits.MaxPagesAtOnce - 1));
-            List<DocumentPageText> pages = await db.DocumentPages.AsNoTracking()
+            List<DocumentPage> rows = await db.DocumentPages.AsNoTracking()
                 .Where(p => p.DocumentId == id && p.Number >= first && p.Number <= end)
                 .OrderBy(p => p.Number)
-                .Select(p => new DocumentPageText(p.Number, p.Text, p.FromImage))
                 .ToListAsync(cancellationToken);
+            ILookup<int, DocumentPassagePlace> places = (await db.DocumentPassages.AsNoTracking()
+                    .Where(p => p.DocumentId == id && p.Page >= first && p.Page <= end)
+                    .OrderBy(p => p.Ordinal)
+                    .Select(p => new { p.Page, p.Id, p.Ordinal, p.Start, p.Length, p.Boxes, p.FigureId })
+                    .ToListAsync(cancellationToken))
+                .ToLookup(p => p.Page, p => new DocumentPassagePlace(p.Id, p.Ordinal, p.Start, p.Length, DocumentBox.Of(p.Boxes), p.FigureId));
+            ILookup<int, DocumentFigureInfo> figures = (await db.DocumentFigures.AsNoTracking()
+                    .Where(f => f.DocumentId == id && f.Page >= first && f.Page <= end)
+                    .OrderBy(f => f.Number)
+                    .ToListAsync(cancellationToken))
+                .ToLookup(f => f.Page, DocumentFigureInfo.Of);
+            List<DocumentPageText> pages = [.. rows.Select(p => new DocumentPageText(p.Number, p.Text, p.FromImage, p.Width, p.Height,
+                [.. places[p.Number]], [.. figures[p.Number]]))];
             return new DocumentPages(DocumentInfo.Of(d), first, end, pages);
         }, cancellationToken: cancellationToken);
 
@@ -265,6 +316,176 @@ public class DocumentsService(
 
         DocumentKind? kind = DocumentKinds.Sniff(read.Bytes, d.Name);
         return kind is null ? null : new DocumentFile(read.Bytes, kind.ContentType, d.Name, kind);
+    }
+
+    /// <summary>A figure's image, of a document the account may read; null when there's none, or it's gone.</summary>
+    public async Task<DocumentFigureImage?> FigureImageAsync(Guid accountId, Guid id, Guid figureId, CancellationToken cancellationToken)
+    {
+        DocumentFigure? figure = await documentsDb.RunAsync(async db => await FindReadableAsync(db, accountId, id, cancellationToken) is null
+            ? null
+            : await db.DocumentFigures.AsNoTracking().FirstOrDefaultAsync(f => f.DocumentId == id && f.Id == figureId, cancellationToken),
+            cancellationToken: cancellationToken);
+        if (figure is null || await blobs.GetAllBytesOrNullAsync(DocumentFigure.BlobOf(id, figureId), cancellationToken) is not { } bytes)
+        {
+            return null;
+        }
+
+        string extension = figure.ContentType switch { "image/jpeg" => "jpg", "image/gif" => "gif", "image/webp" => "webp", _ => "png" };
+        return new DocumentFigureImage(bytes, figure.ContentType, $"{figure.Label}.{extension}");
+    }
+
+    // ---- Notes.
+
+    /// <summary>A document's notes, of one page or all, oldest first; null when the account may not read the document.</summary>
+    public async Task<DocumentNotes?> NotesAsync(Guid accountId, Guid id, int? page, CancellationToken cancellationToken)
+    {
+        (Document? d, List<DocumentNote> notes) = await documentsDb.RunAsync(async db =>
+        {
+            Document? found = await FindReadableAsync(db, accountId, id, cancellationToken);
+            return found is null ? (null, new List<DocumentNote>())
+                : (found, await db.DocumentNotes.AsNoTracking().Where(n => n.DocumentId == id && (page == null || n.Page == page))
+                    .OrderBy(n => n.Page).ThenBy(n => n.CreatedAt).ThenBy(n => n.Id).ToListAsync(cancellationToken));
+        }, cancellationToken: cancellationToken);
+        if (d is null)
+        {
+            return null;
+        }
+
+        bool manages = await InUnitAsync(() => rights.MayManageAsync(accountId, d.ScopeId, cancellationToken));
+        bool mayNote = await InUnitAsync(() => rights.MayNoteAsync(accountId, d.ScopeId, cancellationToken));
+        IReadOnlyDictionary<Guid, string> names = await NamesAsync(notes.Select(n => n.AuthorId), cancellationToken);
+        return new DocumentNotes([.. notes.Select(n => NoteInfo(n, names, manages || (n.AuthorId == accountId && mayNote)))], mayNote);
+    }
+
+    /// <summary>Adds a note to a document the account may read and note, anchored to its page, a range of its text or a figure.</summary>
+    public async Task<DocumentNoteInfo> AddNoteAsync(Guid accountId, Guid id, DocumentNoteAnchor anchor, string text, CancellationToken cancellationToken)
+    {
+        string words = NoteText(text);
+        Document d = await documentsDb.RunAsync(db => FindReadableAsync(db, accountId, id, cancellationToken), cancellationToken: cancellationToken)
+            ?? throw new UserFriendlyException("There's no such document.", DocumentsErrorCodes.NotFound);
+        if (!await InUnitAsync(() => rights.MayNoteAsync(accountId, d.ScopeId, cancellationToken)))
+        {
+            throw new UserFriendlyException("You may not add notes to this document.", DocumentsErrorCodes.Forbidden);
+        }
+
+        DocumentNote note = await documentsDb.RunAsync(async db =>
+        {
+            DocumentNote made = await AnchoredAsync(db, d, anchor, words, accountId, cancellationToken);
+            db.DocumentNotes.Add(made);
+            await db.SaveChangesAsync(cancellationToken);
+            return made;
+        }, cancellationToken: cancellationToken);
+        await events.OnAsync(new DocumentEvent(DocumentActions.Noted, id, d.ScopeId, d.Name, accountId) { NoteId = note.Id }, cancellationToken);
+        return NoteInfo(note, await NamesAsync([accountId], cancellationToken), true);
+    }
+
+    /// <summary>Changes a note's words: its author (who may still note) or the scope's managers.</summary>
+    public async Task<DocumentNoteInfo> EditNoteAsync(Guid accountId, Guid id, Guid noteId, string text, CancellationToken cancellationToken)
+    {
+        string words = NoteText(text);
+        Document d = await ChangeableNoteAsync(accountId, id, noteId, cancellationToken);
+        DocumentNote saved = await documentsDb.RunAsync(async db =>
+        {
+            DocumentNote row = await db.DocumentNotes.FirstAsync(n => n.Id == noteId, cancellationToken);
+            row.Text = words;
+            row.EditedAt = DateTime.UtcNow;
+            await db.SaveChangesAsync(cancellationToken);
+            return row;
+        }, cancellationToken: cancellationToken);
+        await events.OnAsync(new DocumentEvent(DocumentActions.NoteChanged, id, d.ScopeId, d.Name, accountId) { NoteId = noteId }, cancellationToken);
+        return NoteInfo(saved, await NamesAsync([saved.AuthorId], cancellationToken), true);
+    }
+
+    /// <summary>Deletes a note: its author (who may still note) or the scope's managers.</summary>
+    public async Task DeleteNoteAsync(Guid accountId, Guid id, Guid noteId, CancellationToken cancellationToken)
+    {
+        Document d = await ChangeableNoteAsync(accountId, id, noteId, cancellationToken);
+        await documentsDb.RunAsync(db => db.DocumentNotes.Where(n => n.Id == noteId).ExecuteDeleteAsync(cancellationToken), cancellationToken: cancellationToken);
+        await events.OnAsync(new DocumentEvent(DocumentActions.NoteDeleted, id, d.ScopeId, d.Name, accountId) { NoteId = noteId }, cancellationToken);
+    }
+
+    /// <summary>The note's document, when the account may change the note: its author who may still note, or the scope's managers.</summary>
+    private async Task<Document> ChangeableNoteAsync(Guid accountId, Guid id, Guid noteId, CancellationToken ct)
+    {
+        (Document? d, DocumentNote? note) = await documentsDb.RunAsync(async db =>
+        {
+            Document? found = await FindReadableAsync(db, accountId, id, ct);
+            return found is null ? (null, null) : (found, await db.DocumentNotes.AsNoTracking().FirstOrDefaultAsync(n => n.Id == noteId && n.DocumentId == id, ct));
+        }, cancellationToken: ct);
+        if (d is null || note is null)
+        {
+            throw new UserFriendlyException("There's no such note.", DocumentsErrorCodes.NotFound);
+        }
+
+        bool mine = note.AuthorId == accountId && await InUnitAsync(() => rights.MayNoteAsync(accountId, d.ScopeId, ct));
+        if (!mine && !await InUnitAsync(() => rights.MayManageAsync(accountId, d.ScopeId, ct)))
+        {
+            throw new UserFriendlyException("Only its author or those who manage this place may change this note.", DocumentsErrorCodes.Forbidden);
+        }
+
+        return d;
+    }
+
+    /// <summary>A note anchored where it says, its anchor checked against the document: its page, its range within the page's text, its figure on that page.</summary>
+    private static async Task<DocumentNote> AnchoredAsync(IDocumentsDbContext db, Document d, DocumentNoteAnchor anchor, string text, Guid author, CancellationToken ct)
+    {
+        int page = anchor.Page;
+        string? pageText = await db.DocumentPages.AsNoTracking().Where(p => p.DocumentId == d.Id && p.Number == page).Select(p => p.Text).FirstOrDefaultAsync(ct);
+        if (pageText is null)
+        {
+            throw new UserFriendlyException($"The document has no page {page}.", DocumentsErrorCodes.Invalid);
+        }
+
+        DocumentNote note = new(Guid.NewGuid(), d.Id, page, text, author);
+        if (anchor.FigureId is { } figure)
+        {
+            if (!await db.DocumentFigures.AnyAsync(f => f.Id == figure && f.DocumentId == d.Id && f.Page == page, ct))
+            {
+                throw new UserFriendlyException("The document has no such figure on that page.", DocumentsErrorCodes.Invalid);
+            }
+
+            note.FigureId = figure;
+        }
+
+        if (anchor.Start is { } start && anchor.Length is { } length)
+        {
+            if (start < 0 || length <= 0 || start + length > pageText.Length)
+            {
+                throw new UserFriendlyException("The note's words aren't within the page's text.", DocumentsErrorCodes.Invalid);
+            }
+
+            note.Start = start;
+            note.Length = length;
+        }
+
+        note.Boxes = DocumentBox.Flat(anchor.Boxes);
+        string? quote = anchor.Quote?.Trim() is { Length: > 0 } q ? q
+            : note.Start is { } s && note.Length is { } l ? pageText.Substring(s, l) : null;
+        note.Quote = quote is null ? null : quote.Length <= DocumentsLimits.QuoteLength ? quote : quote[..DocumentsLimits.QuoteLength];
+        return note;
+    }
+
+    private static string NoteText(string? text)
+    {
+        string words = (text ?? "").Trim();
+        if (words.Length == 0)
+        {
+            throw new UserFriendlyException("Write the note.", DocumentsErrorCodes.Invalid);
+        }
+
+        return words.Length <= DocumentsLimits.NoteLength
+            ? words
+            : throw new UserFriendlyException($"A note is at most {DocumentsLimits.NoteLength:N0} characters.", DocumentsErrorCodes.Invalid);
+    }
+
+    private static DocumentNoteInfo NoteInfo(DocumentNote n, IReadOnlyDictionary<Guid, string> names, bool mayChange) =>
+        new(n.Id, n.DocumentId, n.Page, n.Start, n.Length, DocumentBox.Of(n.Boxes), n.FigureId, n.Quote, n.Text, n.AuthorId,
+            n.AuthorId is { } a && names.TryGetValue(a, out string? name) ? name : null, n.CreatedAt, n.EditedAt, mayChange);
+
+    private async Task<IReadOnlyDictionary<Guid, string>> NamesAsync(IEnumerable<Guid?> ids, CancellationToken ct)
+    {
+        Guid[] wanted = [.. ids.OfType<Guid>().Distinct()];
+        return wanted.Length == 0 ? new Dictionary<Guid, string>() : await InUnitAsync(() => people.NamesAsync(wanted, ct));
     }
 
     /// <summary>Renames a document or changes its class; a new class embeds its passages again, through a model allowed it.</summary>
@@ -407,14 +628,20 @@ public class DocumentsService(
         return found.Count;
     }
 
-    /// <summary>Whether any document names the account as the one who added it (an identity package's "account in use").</summary>
+    /// <summary>Whether any document or note names the account as the one who added or wrote it (an identity package's "account in use").</summary>
     public Task<bool> NamesAccountAsync(Guid accountId, CancellationToken cancellationToken) =>
-        documentsDb.RunAsync(db => db.Documents.AnyAsync(d => d.AddedBy == accountId, cancellationToken), cancellationToken: cancellationToken);
+        documentsDb.RunAsync(async db => await db.Documents.AnyAsync(d => d.AddedBy == accountId, cancellationToken)
+            || await db.DocumentNotes.AnyAsync(n => n.AuthorId == accountId, cancellationToken), cancellationToken: cancellationToken);
 
-    /// <summary>For erasure: the account's name goes from what it added (the documents stay, added by no one). How many.</summary>
+    /// <summary>
+    /// For erasure: the account's name goes from what it added and the notes it wrote (they stay, by no one). How many
+    /// documents and notes.
+    /// </summary>
     public Task<int> ForgetAccountAsync(Guid accountId, CancellationToken cancellationToken) =>
-        documentsDb.RunAsync(db => db.Documents.Where(d => d.AddedBy == accountId)
-            .ExecuteUpdateAsync(s => s.SetProperty(d => d.AddedBy, (Guid?)null), cancellationToken), cancellationToken: cancellationToken);
+        documentsDb.RunAsync(async db => await db.Documents.Where(d => d.AddedBy == accountId)
+                .ExecuteUpdateAsync(s => s.SetProperty(d => d.AddedBy, (Guid?)null), cancellationToken)
+            + await db.DocumentNotes.Where(n => n.AuthorId == accountId)
+                .ExecuteUpdateAsync(s => s.SetProperty(n => n.AuthorId, (Guid?)null), cancellationToken), cancellationToken: cancellationToken);
 
     // ---- Shared.
 
@@ -500,15 +727,25 @@ public class DocumentsService(
         }
 
         Guid[] ids = [.. documents.Select(d => d.Id)];
-        await documentsDb.RunAsync(async db =>
+        List<(Guid Document, Guid Figure)> figures = await documentsDb.RunAsync(async db =>
         {
+            List<(Guid, Guid)> images = await db.DocumentFigures.Where(f => ids.Contains(f.DocumentId))
+                .Select(f => new ValueTuple<Guid, Guid>(f.DocumentId, f.Id)).ToListAsync(ct);
+            await db.DocumentNotes.Where(n => ids.Contains(n.DocumentId)).ExecuteDeleteAsync(ct);
             await db.DocumentPassages.Where(p => ids.Contains(p.DocumentId)).ExecuteDeleteAsync(ct);
+            await db.DocumentFigures.Where(f => ids.Contains(f.DocumentId)).ExecuteDeleteAsync(ct);
             await db.DocumentPages.Where(p => ids.Contains(p.DocumentId)).ExecuteDeleteAsync(ct);
             await db.Documents.Where(d => ids.Contains(d.Id)).ExecuteDeleteAsync(ct);
+            return images;
         }, isTransactional: true, ct);
         foreach (Document d in documents.Where(d => d.Source == DocumentSources.Library))
         {
             await blobs.DeleteAsync(DocumentsStore.BlobOf(d.Id), ct);
+        }
+
+        foreach ((Guid document, Guid figure) in figures)
+        {
+            await blobs.DeleteAsync(DocumentFigure.BlobOf(document, figure), ct);
         }
     }
 

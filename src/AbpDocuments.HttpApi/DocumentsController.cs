@@ -1,6 +1,7 @@
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Mvc;
 using AbpCluster.Storage;
+using AbpDocuments.Reading;
 using Volo.Abp;
 using Volo.Abp.AspNetCore.Mvc;
 using Volo.Abp.Uow;
@@ -12,6 +13,27 @@ public sealed record RenameDocumentInput(string Name);
 
 /// <summary>A change of a document's class.</summary>
 public sealed record ClassifyDocumentInput(string DataClass);
+
+/// <summary>A note to add: where it is (its page, a range of the page's text with its boxes, or a figure), the words it's about, and the note.</summary>
+public sealed record AddNoteInput
+{
+    public int Page { get; init; }
+
+    public int? Start { get; init; }
+
+    public int? Length { get; init; }
+
+    public List<DocumentBox>? Boxes { get; init; }
+
+    public Guid? FigureId { get; init; }
+
+    public string? Quote { get; init; }
+
+    public string Text { get; init; } = "";
+}
+
+/// <summary>A note's new words.</summary>
+public sealed record EditNoteInput(string Text);
 
 /// <summary>A search, as the API takes it.</summary>
 public sealed record SearchDocumentsInput
@@ -29,8 +51,9 @@ public sealed record SearchDocumentsInput
 
 /// <summary>
 /// The documents a caller may read, as the host's rights and filter decide: listing them, adding a file, a document's
-/// pages and file, renaming it, changing its class, reading it again, deleting it, and searching. A document the caller
-/// may not read is one there isn't (404). No transaction is held around a request: the package's work brings its own.
+/// pages (with where each passage is, and its figures), its file and its figures' images, renaming it, changing its
+/// class, reading it again, deleting it, people's notes on it, and searching. A document the caller may not read is one
+/// there isn't (404). No transaction is held around a request: the package's work brings its own.
 /// </summary>
 [Route("")]
 [UnitOfWork(IsDisabled = true)]
@@ -66,7 +89,10 @@ public class DocumentsController(DocumentsService documents, DocumentsSearch sea
     public async Task<DocumentInfo> Get(Guid id, CancellationToken ct) =>
         await documents.GetAsync(actor.Get(), id, ct) ?? throw Missing();
 
-    /// <summary>The text of pages <c>from</c> to <c>to</c> (20 at most), each kept within the document's pages.</summary>
+    /// <summary>
+    /// The text of pages <c>from</c> to <c>to</c> (20 at most), each kept within the document's pages: each with its size
+    /// (a PDF page's), where each passage is (its range of the text, its boxes on the page), and its figures.
+    /// </summary>
     [HttpGet("{id:guid}/pages")]
     public async Task<DocumentPages> Pages(Guid id, [FromQuery] int from = 1, [FromQuery] int to = 0, CancellationToken ct = default) =>
         await documents.PagesAsync(actor.Get(), id, from, to, ct) ?? throw Missing();
@@ -90,6 +116,42 @@ public class DocumentsController(DocumentsService documents, DocumentsSearch sea
 
         FileKinds.ServeSafely(Response);
         return File(file.Bytes, file.ContentType, file.Name);
+    }
+
+    /// <summary>A figure's image, shown inline as the picture it is; nothing of a page runs in it.</summary>
+    [HttpGet("{id:guid}/figures/{figureId:guid}/image")]
+    public async Task<IActionResult> FigureImage(Guid id, Guid figureId, CancellationToken ct = default)
+    {
+        DocumentFigureImage image = await documents.FigureImageAsync(actor.Get(), id, figureId, ct)
+            ?? throw new UserFriendlyException("There's no such figure.", DocumentsErrorCodes.NotFound);
+        Response.Headers.XContentTypeOptions = "nosniff";
+        Response.Headers.CacheControl = "private, no-store";
+        Response.Headers.ContentSecurityPolicy = "default-src 'none'; img-src 'self'; style-src 'unsafe-inline'; sandbox";
+        Response.Headers.ContentDisposition = new System.Net.Mime.ContentDisposition { FileName = Ascii(image.Name), Inline = true }.ToString()
+            + "; filename*=UTF-8''" + Uri.EscapeDataString(image.Name);
+        return File(image.Bytes, image.ContentType);
+    }
+
+    /// <summary>A document's notes (of a <c>page</c>, or all), oldest first, and whether the caller may add one.</summary>
+    [HttpGet("{id:guid}/notes")]
+    public async Task<DocumentNotes> Notes(Guid id, [FromQuery] int? page = null, CancellationToken ct = default) =>
+        await documents.NotesAsync(actor.Get(), id, page, ct) ?? throw Missing();
+
+    /// <summary>Adds a note on a page, on a range of its text or on a figure.</summary>
+    [HttpPost("{id:guid}/notes")]
+    public Task<DocumentNoteInfo> AddNote(Guid id, [FromBody] AddNoteInput input, CancellationToken ct) =>
+        documents.AddNoteAsync(actor.Get(), id, new DocumentNoteAnchor(input.Page, input.Start, input.Length, input.Boxes, input.FigureId, input.Quote), input.Text, ct);
+
+    /// <summary>Changes a note's words: its author's, or the scope's managers'.</summary>
+    [HttpPut("{id:guid}/notes/{noteId:guid}")]
+    public Task<DocumentNoteInfo> EditNote(Guid id, Guid noteId, [FromBody] EditNoteInput input, CancellationToken ct) =>
+        documents.EditNoteAsync(actor.Get(), id, noteId, input.Text, ct);
+
+    [HttpDelete("{id:guid}/notes/{noteId:guid}")]
+    public async Task<NoContentResult> DeleteNote(Guid id, Guid noteId, CancellationToken ct)
+    {
+        await documents.DeleteNoteAsync(actor.Get(), id, noteId, ct);
+        return NoContent();
     }
 
     /// <summary>Renames a document.</summary>
