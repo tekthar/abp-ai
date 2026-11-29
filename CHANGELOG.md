@@ -6,6 +6,8 @@ All notable changes to AbpAi are written here. The format follows
 
 ## [Unreleased]
 
+## [0.12.0] - 2026-11-29
+
 AbpDocuments: where things are, figures, notes. AbpAi's own packages are unchanged. Documents read before this keep
 working; read them again for places and figures. A host adds a migration (two tables, columns on three).
 
