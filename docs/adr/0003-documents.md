@@ -210,8 +210,8 @@ content is often the answer.
   upload whose Flate stream is a few kilobytes of packed zeros could inflate to gigabytes in the reading's process.
   `ReadTimeout` doesn't bound memory, and an `OutOfMemoryException` isn't something to recover from. A stream's
   `/Length` is its packed size, so it says nothing about what it inflates to.
-- **0.13.0 counts what PdfPig decodes, with the package's own filters inside it** (Toda Dev's proposal, replacing a
-  pre-scan of the file; `Reading/PdfFilters.cs`). The reader opens each PDF with `ParsingOptions.FilterProvider` set
+- **0.13.0 counts what PdfPig decodes, with the package's own filters inside it** (replacing a pre-scan of
+  the file; `Reading/PdfFilters.cs`). The reader opens each PDF with `ParsingOptions.FilterProvider` set
   to a provider made for that document.
   - **What it gives:** its own `FlateDecode`, `LZWDecode`, `RunLengthDecode` and `ASCII85Decode`. The others come from
     `DefaultFilterProvider.Instance`, wrapped so that their output counts too.

@@ -29,6 +29,8 @@ if [[ "${1:-}" == "--packages" ]]; then
     while IFS= read -r line; do report "${file#"$work"/}" "$line"; done < <(grep -aoP "[^\x00-\x1f\"<>]{0,40}($pattern)[^\x00-\x1f\"<>]{0,40}" "$file" | sort -u)
   done < <(grep -rlaP "$pattern" "$work" || true)
 else
+  # git grep finds nothing outside a checkout (a git archive copy), which would pass in silence.
+  git rev-parse --git-dir >/dev/null 2>&1 || { echo "Not a git checkout: run this in the repository, or with --packages." >&2; exit 2; }
   exclude=()
   for path in "${allowed[@]}"; do exclude+=(":!$path"); done
   while IFS= read -r hit; do
