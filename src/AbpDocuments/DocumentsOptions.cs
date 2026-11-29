@@ -54,6 +54,15 @@ public sealed class DocumentsOptions
     public int MinFigurePixels { get; set; } = 32;
 
     /// <summary>
+    /// The most pixels a PDF's picture may say it has (width times height) to be decoded at all, as a figure or a scanned
+    /// page: 40 million. Its stream could otherwise inflate to gigabytes.
+    /// </summary>
+    public long MaxImagePixels { get; set; } = 40_000_000;
+
+    /// <summary>The most bytes a figure's image may have to be kept (and sent to a model): 10 MB. Larger ones are left out.</summary>
+    public long MaxFigureBytes { get; set; } = 10L * 1024 * 1024;
+
+    /// <summary>
     /// How many passages one embedding model's vectors must have before they get an HNSW index of their own (made in
     /// the background, concurrently): 10,000. Below, search by meaning is exact. Zero: never.
     /// </summary>

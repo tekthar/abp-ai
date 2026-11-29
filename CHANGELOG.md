@@ -31,6 +31,10 @@ working; read them again for places and figures. A host adds a migration (two ta
 - A Word file saved by Word has Word's own pages (`w:lastRenderedPageBreak`), empty ones too.
 - The vector distance is pgvector's `<=>` operator (the same cosine distance), cast to `vector(N)` when the size is known.
 - Describing figures has a run's time of its own; `ReadTimeout` covers reading the file.
+- `FoundPassage` and `DocumentPageText` have more positional parameters (places, figures), and `DocumentInfo` has
+  `Figures`: code that builds or deconstructs them changes.
+- A PDF's picture that says it has more than `MaxImagePixels` (40 million) isn't decoded, as a figure or a scanned
+  page; a figure's image past `MaxFigureBytes` (10 MB) isn't kept.
 
 ## [0.11.0] - 2026-11-29
 

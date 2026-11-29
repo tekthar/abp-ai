@@ -45,17 +45,19 @@ public sealed record SourcePage(int Number, string Text, byte[]? Image = null, s
 public sealed class DocumentUnreadableException(string message, Exception? inner = null) : Exception(message, inner);
 
 /// <summary>
-/// How much of a file is read: pages, characters in all and on one page, and a Word file's unzipped bytes; and which
-/// pictures are figures (their share of a PDF page, their pixels each way, how many a document keeps).
+/// How much of a file is read: pages, characters in all and on one page, and a Word file's unzipped bytes; which
+/// pictures are figures (their share of a PDF page, their pixels each way, how many a document keeps); and the most
+/// pixels a PDF's picture may say it has before it's decoded, and the most bytes a figure's image may have to be kept.
 /// </summary>
 public sealed record ReadLimits(int MaxPages, int MaxCharacters = 2_000_000, int MaxPageCharacters = 500_000, long MaxUnzippedBytes = 100L * 1024 * 1024,
-    double MinFigureShare = 0.02, int MinFigurePixels = 32, int MaxFigures = 100)
+    double MinFigureShare = 0.02, int MinFigurePixels = 32, int MaxFigures = 100, long MaxImagePixels = 40_000_000, long MaxFigureBytes = 10L * 1024 * 1024)
 {
     /// <summary>The most a zip's entry may grow on unzipping, past a megabyte.</summary>
     public const int MaxZipRatio = 100;
 
     public static ReadLimits Of(DocumentsOptions o) =>
-        new(o.MaxPages, o.MaxCharacters, o.MaxPageCharacters, o.MaxUnzippedBytes, o.MinFigureShare, o.MinFigurePixels, o.MaxFigures);
+        new(o.MaxPages, o.MaxCharacters, o.MaxPageCharacters, o.MaxUnzippedBytes, o.MinFigureShare, o.MinFigurePixels, o.MaxFigures, o.MaxImagePixels,
+            o.MaxFigureBytes);
 }
 
 /// <summary>Takes the pages out of a file of a kind, without models: the text a file holds, where it is, its figures, and the images a model must read.</summary>
@@ -180,7 +182,7 @@ public static class PageReaders
                 }
 
                 int letters = layout.Text.Count(char.IsLetterOrDigit);
-                if (letters < ScannedBelow && LargestImage(page) is { } image)
+                if (letters < ScannedBelow && LargestImage(page, limits.MaxImagePixels) is { } image)
                 {
                     pages.Add(new SourcePage(n, layout.Text, image.Bytes, image.Type) { Width = place.Width, Height = place.Height });
                     continue;
@@ -412,12 +414,19 @@ public static class PageReaders
         return null;
     }
 
-    /// <summary>A scanned page's image: its largest that is a PNG or JPEG as it's kept, or can be made a PNG.</summary>
-    private static PageImage? LargestImage(PdfPage page)
+    /// <summary>
+    /// Whether a picture says it has more pixels than may be decoded: its stream could inflate to gigabytes, so it's
+    /// left out before anything of it is decoded.
+    /// </summary>
+    internal static bool TooManyPixels(IPdfImage image, long most) =>
+        image.WidthInSamples <= 0 || image.HeightInSamples <= 0 || (long)image.WidthInSamples * image.HeightInSamples > most;
+
+    /// <summary>A scanned page's image: its largest that is a PNG or JPEG as it's kept, or can be made a PNG, of no more pixels than may be decoded.</summary>
+    private static PageImage? LargestImage(PdfPage page, long maxPixels)
     {
         foreach (IPdfImage image in page.GetImages().OrderByDescending(i => i.BoundingBox.Width * i.BoundingBox.Height))
         {
-            if (Decoded(image) is { } decoded)
+            if (!TooManyPixels(image, maxPixels) && Decoded(image) is { } decoded)
             {
                 return decoded;
             }
@@ -452,9 +461,11 @@ public static class PageReaders
             }
 
             PdfRectangle r = image.BoundingBox;
+            // The sizes it says it has are checked first: nothing of it is decoded past the most pixels.
             if (image.IsImageMask || Math.Abs(r.Width * r.Height) < limits.MinFigureShare * place.Area
                 || image.WidthInSamples < limits.MinFigurePixels || image.HeightInSamples < limits.MinFigurePixels
-                || Decoded(image) is not { } decoded)
+                || TooManyPixels(image, limits.MaxImagePixels)
+                || Decoded(image) is not { } decoded || decoded.Bytes.LongLength > limits.MaxFigureBytes)
             {
                 continue;
             }
@@ -705,8 +716,18 @@ public static class PageReaders
 
                 type = part.ContentType;
                 using Stream stream = part.GetStream(FileMode.Open, FileAccess.Read);
+                if (stream.CanSeek && stream.Length > _limits.MaxFigureBytes)
+                {
+                    return; // Too large to keep, or to send to a model.
+                }
+
                 using MemoryStream read = new();
                 stream.CopyTo(read);
+                if (read.Length > _limits.MaxFigureBytes)
+                {
+                    return;
+                }
+
                 bytes = read.ToArray();
             }
             catch (Exception e) when (e is ArgumentOutOfRangeException or KeyNotFoundException or InvalidOperationException or IOException)
@@ -714,7 +735,8 @@ public static class PageReaders
                 return; // A picture its file doesn't hold.
             }
 
-            if (ImageSize.Of(bytes) is { } size && (size.Width < _limits.MinFigurePixels || size.Height < _limits.MinFigurePixels))
+            if (ImageSize.Of(bytes) is { } size && (size.Width < _limits.MinFigurePixels || size.Height < _limits.MinFigurePixels
+                || (long)size.Width * size.Height > _limits.MaxImagePixels))
             {
                 return;
             }

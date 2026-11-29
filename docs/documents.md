@@ -129,6 +129,7 @@ counted in `Withheld`, never returned.
 | `Worker` | true | Whether this server reads documents. |
 | `MaxFigures` | 100 | The most figures one document keeps (each is a model call). |
 | `MinFigureShare`, `MinFigurePixels` | 0.02, 32 | How much of a PDF page a picture must cover, and its pixels each way, to be a figure. |
+| `MaxImagePixels`, `MaxFigureBytes` | 40000000, 10485760 (10 MB) | The most pixels a PDF's picture may say it has to be decoded at all, and the most bytes a figure's image may have to be kept. |
 | `VectorIndexFrom` | 10000 | The passages one embedding model needs for an HNSW index of its own (0: never). |
 
 ## 6. A host's own files
@@ -170,6 +171,10 @@ Under `DocumentsHttpOptions.RoutePrefix` (`api/documents`), signed in:
 | `PUT {id}` (`name`), `PUT {id}/class` (`dataClass`, sensitive) | renames, changes the class |
 | `POST {id}/reindex`, `DELETE {id}` | reads again, deletes |
 | `POST search` (`query`, `scopeIds`, `includeSite`, `documentIds`, `take`) | passages, best first |
+
+Search writes its distance with Npgsql's own expression for an operator it doesn't know (pgvector's `<=>`), an internal
+API of Npgsql.EntityFrameworkCore.PostgreSQL. It's tested with 10.0.0 (as ABP 10.6.1 brings it); a host on a newer major
+version should run its search once before going live, since a changed API would fail there (a `MissingMethodException`).
 
 Places are 0 to 1 from the top left of the page as it's shown (pdf.js's viewport): `x * viewport.width`, and so on. A
 passage's `start` and `length` are its range of the page's `text`. A document the caller may not read answers 404. Files are served `nosniff`: a PDF or picture inline for the browser's

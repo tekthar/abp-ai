@@ -179,6 +179,8 @@ public sealed class FiguresAndNotesTests : IAsyncLifetime
         Assert.Equal(DocumentsErrorCodes.Invalid, (await Assert.ThrowsAsync<UserFriendlyException>(() =>
             Documents.AddNoteAsync(Member, report.Id, new DocumentNoteAnchor(1, page.Text.Length - 2, 10), "Past the end.", default))).Code);
         Assert.Equal(DocumentsErrorCodes.Invalid, (await Assert.ThrowsAsync<UserFriendlyException>(() =>
+            Documents.AddNoteAsync(Member, report.Id, new DocumentNoteAnchor(1, 5, int.MaxValue), "Overflowing.", default))).Code);
+        Assert.Equal(DocumentsErrorCodes.Invalid, (await Assert.ThrowsAsync<UserFriendlyException>(() =>
             Documents.AddNoteAsync(Member, report.Id, new DocumentNoteAnchor(1, FigureId: Guid.NewGuid()), "No such figure.", default))).Code);
         Assert.Equal(DocumentsErrorCodes.Invalid, (await Assert.ThrowsAsync<UserFriendlyException>(() =>
             Documents.AddNoteAsync(Member, report.Id, new DocumentNoteAnchor(1), "   ", default))).Code);

@@ -449,7 +449,7 @@ public class DocumentsService(
 
         if (anchor.Start is { } start && anchor.Length is { } length)
         {
-            if (start < 0 || length <= 0 || start + length > pageText.Length)
+            if (start < 0 || start > pageText.Length || length <= 0 || length > pageText.Length - start)
             {
                 throw new UserFriendlyException("The note's words aren't within the page's text.", DocumentsErrorCodes.Invalid);
             }

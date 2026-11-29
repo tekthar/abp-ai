@@ -59,6 +59,55 @@ internal static class TestFiles
         return builder.Build();
     }
 
+    /// <summary>
+    /// A PDF written by hand whose picture says it is 40,000 by 40,000 pixels, its stream a megabyte of zeros packed
+    /// small: decoding it would want gigabytes. With text on the page, or without (a scanned page).
+    /// </summary>
+    public static byte[] PdfWithHugeImage(bool withText)
+    {
+        using MemoryStream packedStream = new();
+        using (ZLibStream z = new(packedStream, CompressionLevel.Optimal, leaveOpen: true))
+        {
+            z.Write(new byte[1024 * 1024]);
+        }
+
+        byte[] packed = packedStream.ToArray();
+        string content = "q 400 0 0 300 100 400 cm /Im1 Do Q"
+            + (withText ? "\nBT /F1 12 Tf 40 780 Td (A page of text with a picture that says it is enormous.) Tj ET" : "");
+        static byte[] Ascii(string s) => System.Text.Encoding.ASCII.GetBytes(s);
+        List<byte[]> objects =
+        [
+            Ascii("<< /Type /Catalog /Pages 2 0 R >>"),
+            Ascii("<< /Type /Pages /Kids [3 0 R] /Count 1 >>"),
+            Ascii("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Resources << /Font << /F1 5 0 R >> /XObject << /Im1 4 0 R >> >> /Contents 6 0 R >>"),
+            [.. Ascii($"<< /Type /XObject /Subtype /Image /Width 40000 /Height 40000 /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /FlateDecode /Length {packed.Length} >>\nstream\n"),
+                .. packed, .. Ascii("\nendstream")],
+            Ascii("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>"),
+            Ascii($"<< /Length {content.Length} >>\nstream\n{content}\nendstream"),
+        ];
+        using MemoryStream pdf = new();
+        void Write(string s) => pdf.Write(Ascii(s));
+        Write("%PDF-1.7\n");
+        List<long> offsets = [];
+        for (int i = 0; i < objects.Count; i++)
+        {
+            offsets.Add(pdf.Position);
+            Write($"{i + 1} 0 obj\n");
+            pdf.Write(objects[i]);
+            Write("\nendobj\n");
+        }
+
+        long xref = pdf.Position;
+        Write($"xref\n0 {objects.Count + 1}\n0000000000 65535 f \n");
+        foreach (long offset in offsets)
+        {
+            Write($"{offset:D10} 00000 n \n");
+        }
+
+        Write($"trailer\n<< /Size {objects.Count + 1} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n");
+        return pdf.ToArray();
+    }
+
     /// <summary>A PDF of one page that's only a picture: a scanned page.</summary>
     public static byte[] ScannedPdf()
     {

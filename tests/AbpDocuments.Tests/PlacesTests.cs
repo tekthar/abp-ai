@@ -83,6 +83,25 @@ public class PlacesTests
         Assert.Empty(Assert.Single(PageReaders.Read(DocumentKinds.Pdf, TestFiles.PdfWithFigure(), new ReadLimits(10, MinFigureShare: 0.5), default)).Figures);
     }
 
+    [Fact]
+    public void A_picture_that_says_it_has_too_many_pixels_is_left_out_before_its_decoded_and_a_figure_too_large_isnt_kept()
+    {
+        // 40,000 by 40,000, a megabyte of zeros: on a text page it's no figure, and a page with nothing else isn't scanned.
+        SourcePage text = Assert.Single(PageReaders.Read(DocumentKinds.Pdf, TestFiles.PdfWithHugeImage(withText: true), 10));
+        Assert.Contains("says it is enormous", text.Text);
+        Assert.Empty(text.Figures);
+        SourcePage alone = Assert.Single(PageReaders.Read(DocumentKinds.Pdf, TestFiles.PdfWithHugeImage(withText: false), 10));
+        Assert.False(alone.NeedsModel);
+
+        // The cap is what leaves them out: past a low one, an ordinary figure and a scanned page's image go too.
+        Assert.Empty(Assert.Single(PageReaders.Read(DocumentKinds.Pdf, TestFiles.PdfWithFigure(), new ReadLimits(10, MaxImagePixels: 1000), default)).Figures);
+        Assert.False(Assert.Single(PageReaders.Read(DocumentKinds.Pdf, TestFiles.ScannedPdf(), new ReadLimits(10, MaxImagePixels: 10), default)).NeedsModel);
+
+        // A figure's image past the most bytes isn't kept, in a PDF or a Word file.
+        Assert.Empty(Assert.Single(PageReaders.Read(DocumentKinds.Pdf, TestFiles.PdfWithFigure(), new ReadLimits(10, MaxFigureBytes: 10), default)).Figures);
+        Assert.Empty(Assert.Single(PageReaders.Read(DocumentKinds.Word, TestFiles.WordWithFigure(), new ReadLimits(10, MaxFigureBytes: 10), default)).Figures);
+    }
+
     [Theory]
     [InlineData("Figure 3: Sales by region", "Figure 3")]
     [InlineData("Fig. 2.1 The plant", "Fig. 2.1")]
