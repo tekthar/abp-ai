@@ -205,8 +205,21 @@ content is often the answer.
 - A Word file saved by something other than Word may have no rendered breaks: its pages are its page breaks.
 - Documents read before 0.12.0 have no places, figures or Word pages as Word laid them out until they're read again.
 - A figure's description costs a model call; `MaxFigures` (100) caps them per document.
+- **Known limit: a PDF's streams can inflate past any memory.** PdfPig inflates a filtered stream whole when it reads
+  it: a page's content stream, or a picture's whose declared size is small enough to pass `MaxImagePixels`. A small
+  upload whose Flate stream is a few kilobytes of packed zeros can inflate to gigabytes in the reading's process, as
+  it could since 0.11.0. `ReadTimeout` doesn't bound memory, and an `OutOfMemoryException` isn't something to recover
+  from. A stream's `/Length` is its packed size, so it says nothing about what it inflates to.
+- **For 0.13.0, a pre-scan** before PdfPig opens the file: each FlateDecode stream inflated by the package itself,
+  through a `ZLibStream` whose output is counted and thrown away, and the document refused when one stream, or all
+  together, passes `MaxUnzippedBytes`, as a Word file's zip is checked. It needs no new process and covers the filter
+  almost every inflation bomb uses. LZW and the other filters (which expand far less) stay a known limit, as does
+  anything else in PdfPig's own reading, until PDFs are read in a process of their own with a memory cap (a child
+  process, or AbpSandbox): the sturdy fix, left open below.
 
 ## Open
 
+- Reading PDFs in a process of their own with a memory cap (a child process, or AbpSandbox), so no file a parser
+  mishandles can take the server's memory, after 0.13.0's pre-scan of Flate streams.
 - Whether a document's class should also decide who reads it (sensitive documents for some of a scope's people), or
   only where its text may go.
