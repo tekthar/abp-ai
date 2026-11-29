@@ -131,15 +131,41 @@ public static class PageReaders
     }
 
     // ---- PDF: its text layer, page by page, with where each word is; its pictures past a size are figures; a page with
-    // (almost) no text is scanned, its largest image read by a model.
+    // (almost) no text is scanned, its largest image read by a model. PdfPig decodes its streams with the package's
+    // filters, which count what they unpack (PdfFilters.cs).
 
     internal static IReadOnlyList<SourcePage> Pdf(byte[] bytes, ReadLimits limits, CancellationToken cancellationToken)
+    {
+        PdfDecoding decoding = new(limits.MaxUnzippedBytes, limits.MaxImagePixels, cancellationToken);
+        try
+        {
+            IReadOnlyList<SourcePage> pages = PdfPages(bytes, limits, decoding, cancellationToken);
+            Unpacked(decoding);
+            return pages;
+        }
+        catch (Exception e) when (decoding.Passed)
+        {
+            // Whatever PdfPig made of it (an error it caught and a parse of what came back, say), the reason is the size.
+            throw new DocumentUnreadableException(new PdfTooLargeException(decoding.Most).Message, e);
+        }
+    }
+
+    /// <summary>Stops the reading once the PDF's streams have unpacked to more than they may, even if PdfPig went on without them.</summary>
+    private static void Unpacked(PdfDecoding decoding)
+    {
+        if (decoding.Passed)
+        {
+            throw new DocumentUnreadableException(new PdfTooLargeException(decoding.Most).Message);
+        }
+    }
+
+    private static IReadOnlyList<SourcePage> PdfPages(byte[] bytes, ReadLimits limits, PdfDecoding decoding, CancellationToken cancellationToken)
     {
         int maxPages = limits.MaxPages;
         PdfDocument pdf;
         try
         {
-            pdf = PdfDocument.Open(bytes, new ParsingOptions { UseLenientParsing = true });
+            pdf = PdfDocument.Open(bytes, new ParsingOptions { UseLenientParsing = true, FilterProvider = decoding.Filters() });
         }
         catch (Exception e) when (e.GetType().Name.Contains("Password", StringComparison.Ordinal) || e.Message.Contains("password", StringComparison.OrdinalIgnoreCase))
         {
@@ -152,6 +178,7 @@ public static class PageReaders
 
         using (pdf)
         {
+            Unpacked(decoding);
             if (pdf.NumberOfPages > maxPages)
             {
                 throw new DocumentUnreadableException($"It has {pdf.NumberOfPages} pages; at most {maxPages} are read.");
@@ -173,6 +200,7 @@ public static class PageReaders
                     throw new DocumentUnreadableException($"Page {n} of the PDF is damaged.", e);
                 }
 
+                Unpacked(decoding);
                 PdfPlace place = new(page);
                 PdfLayout layout = PdfLayoutOf(page, place);
                 characters += layout.Text.Length;
@@ -182,13 +210,15 @@ public static class PageReaders
                 }
 
                 int letters = layout.Text.Count(char.IsLetterOrDigit);
-                if (letters < ScannedBelow && LargestImage(page, limits.MaxImagePixels) is { } image)
+                if (letters < ScannedBelow && LargestImage(page, limits.MaxImagePixels, decoding) is { } image)
                 {
+                    Unpacked(decoding);
                     pages.Add(new SourcePage(n, layout.Text, image.Bytes, image.Type) { Width = place.Width, Height = place.Height });
                     continue;
                 }
 
-                List<SourceFigure> found = figures < limits.MaxFigures ? PdfFigures(page, place, layout, limits, limits.MaxFigures - figures) : [];
+                List<SourceFigure> found = figures < limits.MaxFigures ? PdfFigures(page, place, layout, limits, limits.MaxFigures - figures, decoding) : [];
+                Unpacked(decoding);
                 figures += found.Count;
                 pages.Add(new SourcePage(n, layout.Text) { Width = place.Width, Height = place.Height, Words = layout.Words, Figures = found });
             }
@@ -390,9 +420,13 @@ public static class PageReaders
 
     private sealed record PageImage(byte[] Bytes, string Type);
 
-    /// <summary>An image's bytes as a model takes them: a PNG as it's kept or made, or a JPEG as it's kept; null otherwise.</summary>
-    private static PageImage? Decoded(IPdfImage image)
+    /// <summary>
+    /// An image's bytes as a model takes them: a PNG as it's kept or made, or a JPEG as it's kept; null otherwise, and
+    /// when it (and its mask) unpack to more than its size allows.
+    /// </summary>
+    private static PageImage? Decoded(IPdfImage image, PdfDecoding decoding)
     {
+        using IDisposable picture = decoding.Picture((long)image.WidthInSamples * image.HeightInSamples);
         try
         {
             if (image.TryGetPng(out byte[]? png) && png is { Length: > 0 })
@@ -422,11 +456,11 @@ public static class PageReaders
         image.WidthInSamples <= 0 || image.HeightInSamples <= 0 || (long)image.WidthInSamples * image.HeightInSamples > most;
 
     /// <summary>A scanned page's image: its largest that is a PNG or JPEG as it's kept, or can be made a PNG, of no more pixels than may be decoded.</summary>
-    private static PageImage? LargestImage(PdfPage page, long maxPixels)
+    private static PageImage? LargestImage(PdfPage page, long maxPixels, PdfDecoding decoding)
     {
         foreach (IPdfImage image in page.GetImages().OrderByDescending(i => i.BoundingBox.Width * i.BoundingBox.Height))
         {
-            if (!TooManyPixels(image, maxPixels) && Decoded(image) is { } decoded)
+            if (!TooManyPixels(image, maxPixels) && Decoded(image, decoding) is { } decoded)
             {
                 return decoded;
             }
@@ -439,7 +473,7 @@ public static class PageReaders
     /// A text page's figures: its pictures that cover enough of it and have enough pixels, top to bottom, each with its
     /// box and the caption beside it (a line above or below that starts like one, with the rest of its paragraph).
     /// </summary>
-    private static List<SourceFigure> PdfFigures(PdfPage page, PdfPlace place, PdfLayout layout, ReadLimits limits, int most)
+    private static List<SourceFigure> PdfFigures(PdfPage page, PdfPlace place, PdfLayout layout, ReadLimits limits, int most, PdfDecoding decoding)
     {
         List<SourceFigure> figures = [];
         IEnumerable<IPdfImage> images;
@@ -465,7 +499,7 @@ public static class PageReaders
             if (image.IsImageMask || Math.Abs(r.Width * r.Height) < limits.MinFigureShare * place.Area
                 || image.WidthInSamples < limits.MinFigurePixels || image.HeightInSamples < limits.MinFigurePixels
                 || TooManyPixels(image, limits.MaxImagePixels)
-                || Decoded(image) is not { } decoded || decoded.Bytes.LongLength > limits.MaxFigureBytes)
+                || Decoded(image, decoding) is not { } decoded || decoded.Bytes.LongLength > limits.MaxFigureBytes)
             {
                 continue;
             }

@@ -121,7 +121,7 @@ counted in `Withheld`, never returned.
 | `MaxPages` | 500 | The most pages a document may have. |
 | `MaxImagePages` | 100 | The most scanned pages of one document read by a model. |
 | `MaxCharacters`, `MaxPageCharacters` | 2000000, 500000 | The most characters of text in a document and on one page (a text or Word file with no breaks is one page). |
-| `MaxUnzippedBytes` | 104857600 (100 MB) | The most a Word file may unzip to; an entry over a megabyte that grows more than 100 times is refused too. |
+| `MaxUnzippedBytes` | 104857600 (100 MB) | The most a Word file may unzip to (an entry over a megabyte that grows more than 100 times is refused too), and the most a PDF's streams unpack to in all, besides its pictures: each picture may unpack to 8 bytes a pixel and a megabyte, and past that it's left out. |
 | `ReadTimeout` | 00:05:00 | The longest one document's reading may take; past it, it fails. |
 | `PassageLength`, `PassageOverlap` | 1200, 150 | About how long a passage is, and how much the next repeats. |
 | `PollEvery` | 00:00:05 | How often a server looks for documents to read. |

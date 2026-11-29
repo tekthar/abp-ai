@@ -205,17 +205,25 @@ content is often the answer.
 - A Word file saved by something other than Word may have no rendered breaks: its pages are its page breaks.
 - Documents read before 0.12.0 have no places, figures or Word pages as Word laid them out until they're read again.
 - A figure's description costs a model call; `MaxFigures` (100) caps them per document.
-- **Known limit: a PDF's streams can inflate past any memory.** PdfPig inflates a filtered stream whole when it reads
+- **In 0.12.0, a PDF's streams could inflate past any memory.** PdfPig inflates a filtered stream whole when it reads
   it: a page's content stream, or a picture's whose declared size is small enough to pass `MaxImagePixels`. A small
-  upload whose Flate stream is a few kilobytes of packed zeros can inflate to gigabytes in the reading's process, as
-  it could since 0.11.0. `ReadTimeout` doesn't bound memory, and an `OutOfMemoryException` isn't something to recover
-  from. A stream's `/Length` is its packed size, so it says nothing about what it inflates to.
-- **For 0.13.0, the package's own filters inside PdfPig** (Toda Dev's proposal, replacing a pre-scan of the file).
-  The reader opens each PDF with `ParsingOptions.FilterProvider` set to a provider made for that document.
+  upload whose Flate stream is a few kilobytes of packed zeros could inflate to gigabytes in the reading's process.
+  `ReadTimeout` doesn't bound memory, and an `OutOfMemoryException` isn't something to recover from. A stream's
+  `/Length` is its packed size, so it says nothing about what it inflates to.
+- **0.13.0 counts what PdfPig decodes, with the package's own filters inside it** (Toda Dev's proposal, replacing a
+  pre-scan of the file; `Reading/PdfFilters.cs`). The reader opens each PDF with `ParsingOptions.FilterProvider` set
+  to a provider made for that document.
   - **What it gives:** its own `FlateDecode`, `LZWDecode` and `RunLengthDecode`. The others come from
     `DefaultFilterProvider.Instance`, wrapped so that their output counts too.
   - **How the cap works:** the package's filters write through a stream that counts what they output and throws past
-    `MaxUnzippedBytes`, the cap a Word file's zip has. The count is one running total per document.
+    `MaxUnzippedBytes`, the cap a Word file's zip has. The count is one running total per document. Once it's
+    passed, or the reading's deadline is, every filter returns nothing at once, so a lenient PdfPig that keeps going
+    decodes nothing more.
+  - **Pictures have their own allowance.** A picture the reader decodes (a figure, a scanned page's image) counts on
+    an allowance of 8 bytes a pixel and a megabyte, its mask included, not on the document's total. A scanned
+    document's pages would otherwise pass 100 MB, and the picture's size (at most `MaxImagePixels`) bounds it already.
+    A picture past its allowance is left out, as one with too many pixels is. The allowance applies only while the
+    reader decodes that picture: a stream whose dictionary says it's a picture gets nothing for saying so.
   - **Why this beats a pre-scan:**
     - Every stream is decoded once.
     - PdfPig's 0.1.16 source sends all its reading's decodes through that provider: object streams, xref streams,
@@ -229,20 +237,29 @@ content is often the answer.
     - Corrupt data still comes back as it came in, as PdfPig's Flate does.
   - **Why a thrown cap isn't enough on its own:** PdfPig catches some exceptions as it reads. Its Flate filter returns
     the input on any error, and lenient parsing falls back when an object fails. So the provider also records that the
-    cap was passed, and the reader checks that record after each PdfPig call. Past the cap it refuses the document with
-    the size message, whatever PdfPig did with the exception.
+    cap was passed, and the reader checks that record after each PdfPig call, and in its catch too. Past the cap it
+    refuses the document with the size message, whatever PdfPig did with the exception, even when what PdfPig did
+    next failed in its own way (a parse of the input a filter gave back).
   - **The other filters:**
     - **RunLength** is the package's own too. It expands at most 128 times its input, but filters chain, so its input
       can be a Flate stream's output already near the cap. A check after decoding wouldn't bound it.
     - **ASCIIHex and ASCII85** come from PdfPig and are counted after they return. ASCIIHex halves its input, and
       ASCII85 at most quadruples it (its `z`).
-    - **CCITT** comes from PdfPig, once its declared `Columns` × `Rows` fits what's left of the cap.
+    - **CCITT** comes from PdfPig, once what it will make room for fits what's left: `ceil(Columns / 8)` bytes a row
+      (`Columns` 1728 by default) times its rows, and its two rows of changes, 4 bytes a column each, in long
+      arithmetic. Its rows are the picture's height when `/Rows` is 0 or missing, as PdfPig takes them (0 means "to
+      the end", which would always fit). One that says neither isn't decoded.
     - **DCT, JPX and JBIG2** aren't decoded by PdfPig 0.1.16: it throws `NotSupportedException`, and a JPEG figure is
       kept as its raw bytes.
-  - **Tests:**
+  - **Tests** (`PdfDecodingTests`):
     - a Flate bomb inside an object stream and one inside a page's content stream, both refused with the size message;
+      a content stream whose dictionary says it's a picture, refused the same;
     - an LZW bomb, and a RunLength stream chained after a Flate one;
-    - a PDF with a predictor reading as before.
+    - 512 MB of spaces packed to half a megabyte, refused at the default 100 MB;
+    - a picture past its allowance left out with the document read, and one within it a figure while the document may
+      unpack only 64 KB;
+    - nothing decoded once past the cap or the deadline; CCITT's rows from the height, and none decoded without either;
+    - Flate and LZW, with each predictor and both `EarlyChange` values, decoding as PdfPig's own filters do.
   - **What's left:** anything else in PdfPig's own reading stays a known limit until PDFs are read in a process of
     their own with a memory cap (a child process, or AbpSandbox): the sturdy fix, left open below.
 
