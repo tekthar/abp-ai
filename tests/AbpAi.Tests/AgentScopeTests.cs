@@ -64,6 +64,18 @@ public class AgentScopeTests
     }
 
     [Fact]
+    public async Task A_skills_output_schema_reaches_the_gateway()
+    {
+        RecordingAi ai = new();
+        System.Text.Json.JsonElement shape = System.Text.Json.JsonSerializer.SerializeToElement(new { type = "object", required = new[] { "type" } });
+        await new AiAgentModels(ai, new Mapping(null, null)).CompleteAsync(Turn with { OutputSchema = shape }, CancellationToken.None);
+        Assert.Equal(shape.GetRawText(), ai.Turn!.OutputSchema?.GetRawText());
+
+        await new AiAgentModels(ai, new Mapping(null, null)).CompleteAsync(Turn, CancellationToken.None);
+        Assert.Null(ai.Turn!.OutputSchema);
+    }
+
+    [Fact]
     public async Task The_runs_person_is_who_a_call_is_for_unless_the_host_says_otherwise()
     {
         Guid person = Guid.NewGuid(), named = Guid.NewGuid();

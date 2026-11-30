@@ -6,6 +6,20 @@ All notable changes to AbpAi are written here. The format follows
 
 ## [Unreleased]
 
+## [0.13.2] - 2026-12-01
+
+AbpAi.Agents: a skill's answer in its output schema's shape. Hosts on AbpAi.Agents now need AbpAgent 0.11.0 or later.
+
+### Fixed
+
+- **A skill's output schema reaches the gateway.** AbpAgent's skills (0.10.0) ask for their last answer in the skill's
+  output schema (`AgentModelRequest.OutputSchema`); `AiAgentModels` didn't pass it on, so the model answered in prose
+  and the skill was refused ("isn't JSON"). It's now the call's `AiRequest.OutputSchema`.
+
+### Changed
+
+- AbpAi.Agents is built on AbpAgent.Contracts 0.11.0 (was 0.5.4).
+
 ## [0.13.1] - 2026-11-29
 
 0.13.0 was tagged but never published: its release run stopped at the names check. 0.13.1 is that release.

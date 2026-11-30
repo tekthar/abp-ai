@@ -191,6 +191,8 @@ public sealed class AiAgentModels(IAi ai, IAiAgentCalls calls) : IAgentModels
         {
             System = request.System,
             Tools = request.Tools,
+            // A skill's answer in its output schema's shape (AbpAgent 0.10.0's AgentModelRequest.OutputSchema).
+            OutputSchema = request.OutputSchema,
             MaxTokens = info.MaxTokens is { } floor && floor > request.MaxTokens ? floor : request.MaxTokens,
             Cache = info.Cache,
             ProviderOptions = info.ProviderOptions,
