@@ -30,9 +30,9 @@
   <PropertyGroup>
     <AbpVersion>10.6.1</AbpVersion>
     <!-- AbpAgent's contracts, for AbpAi.Agents. -->
-    <AbpAgentVersion>0.11.0</AbpAgentVersion>
+    <AbpAgentVersion>0.11.2</AbpAgentVersion>
     <!-- AbpCluster's lock and storage, for AbpDocuments. -->
-    <AbpClusterVersion>0.6.0</AbpClusterVersion>
+    <AbpClusterVersion>0.8.1</AbpClusterVersion>
   </PropertyGroup>
 
   <ItemGroup Condition="'$(IsPackable)' != 'false'">
