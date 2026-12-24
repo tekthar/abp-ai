@@ -16,7 +16,7 @@ namespace AbpAi;
 [DependsOn(typeof(Volo.Abp.EntityFrameworkCore.PostgreSql.AbpEntityFrameworkCorePostgreSqlModule), typeof(AbpSecurityModule))]
 public class AbpAiModule : AbpModule
 {
-    public const string Version = "0.13.1";
+    public const string Version = "0.13.3";
 
     public override void ConfigureServices(ServiceConfigurationContext context)
     {

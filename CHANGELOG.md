@@ -6,6 +6,19 @@ All notable changes to AbpAi are written here. The format follows
 
 ## [Unreleased]
 
+## [0.13.3] - 2026-12-24
+
+Dependency updates. Nothing for a host to change.
+
+### Changed
+
+- AbpAi.Agents is built on AbpAgent.Contracts 0.11.2 (was 0.11.0), and AbpDocuments on AbpCluster 0.8.1 (was 0.6.0).
+- Microsoft.EntityFrameworkCore.Relational, Microsoft.AspNetCore.OpenApi and Microsoft.Extensions.Http 10.0.16.
+
+### Fixed
+
+- The OpenAPI document's version is the package's again; 0.13.2 still said 0.13.1.
+
 ## [0.13.2] - 2026-12-01
 
 AbpAi.Agents: a skill's answer in its output schema's shape. Hosts on AbpAi.Agents now need AbpAgent 0.11.0 or later.
